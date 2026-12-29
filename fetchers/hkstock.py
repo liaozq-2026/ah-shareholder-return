@@ -462,7 +462,8 @@ def fetch_hk_deep_detail(
     dps_cagr_10y = _compute_cagr([v for v in dps_vals_10y if v > 0]) if div_years_paid_10y >= 6 else None
 
     payout_ratio_raw = _safe_float(latest_ann.get("DIVI_RATIO"))
-    payout_ratio = round(payout_ratio_raw * 100.0, 1) if (payout_ratio_raw is not None and payout_ratio_raw <= 3.0) else (round(payout_ratio_raw, 1) if payout_ratio_raw else None)
+    # EastMoney HK DIVI_RATIO is always a decimal ratio (e.g. 0.511 = 51.1%, 3.5 = 350%); <=0 indicates loss-making/no payout
+    payout_ratio = round(payout_ratio_raw * 100.0, 1) if (payout_ratio_raw is not None and payout_ratio_raw > 0) else None
 
     # 4. Cash Flow Statement: fetch annuals (001) separately so we ALWAYS get full 4-year history, plus recent interims for TTM
     cf_ann_rows = _fetch_hk_dc(session, "RPT_HKF10_FN_CASHFLOW_PC", f'(SECUCODE="{secucode}")(DATE_TYPE_CODE="001")', page_size=260, sort_col="REPORT_DATE")

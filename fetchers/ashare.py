@@ -541,9 +541,10 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
     dps_cagr = _compute_cagr([v for v in dps_vals if v > 0]) if div_years_paid >= 3 else None
     dps_cagr_10y = _compute_cagr([v for v in dps_vals_10y if v > 0]) if div_years_paid_10y >= 6 else None
 
-    # Payout ratio (latest fiscal year regular DPS / latest EPS)
+    # Payout ratio (latest annual fiscal year DPS / latest annual EPS)
     latest_eps = _safe_float(latest_ann.get("EPSJB"))
-    latest_fy_dps = dps_by_fy.get(target_years[-1], 0.0)
+    ann_fy = str(latest_ann.get("REPORT_DATE") or "")[:4] or target_years[-1]
+    latest_fy_dps = dps_by_fy.get(ann_fy, 0.0)
     payout_ratio = round((latest_fy_dps / latest_eps) * 100.0, 1) if (latest_eps and latest_eps > 0 and latest_fy_dps > 0) else None
 
     # 5. Historical 5-year yield percentile using unadjusted 5Y monthly prices vs raw historical DPS
