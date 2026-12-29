@@ -381,11 +381,12 @@ def fetch_hk_deep_detail(
             if np_valid[-1] >= max(np_valid) * 0.95 and (max(np_valid) / max(min(np_valid), 1.0) > 2.2):
                 profit_at_peak = True
 
-    # 3. 5-year Dividend History + Exact 365-day Rolling TTM Dividends (RPT_HKF10_INFO_DIVIDEND)
-    div_rows = _fetch_hk_dc(session, "RPT_HKF10_INFO_DIVIDEND", f'(SECUCODE="{secucode}")', page_size=40, sort_col="EX_DIVIDEND_DATE")
+    # 3. 10-year Dividend History + Exact 365-day Rolling TTM Dividends (RPT_HKF10_INFO_DIVIDEND)
+    div_rows = _fetch_hk_dc(session, "RPT_HKF10_INFO_DIVIDEND", f'(SECUCODE="{secucode}")', page_size=80, sort_col="EX_DIVIDEND_DATE")
     ttm_start = (as_of - timedelta(days=365)).strftime("%Y-%m-%d")
     today_str = as_of.strftime("%Y-%m-%d")
-    target_years = [str(as_of.year - i) for i in range(5, 0, -1)]  # e.g. 2021..2025
+    target_years_10y = [str(as_of.year - i) for i in range(10, 0, -1)]  # e.g. 2016..2025
+    target_years = target_years_10y[-5:]                                # e.g. 2021..2025
 
     ttm_reg_dps_hkd = 0.0
     ttm_spec_dps_hkd = 0.0
@@ -422,12 +423,16 @@ def fetch_hk_deep_detail(
     spec_div_yield = (ttm_spec_dps_hkd / item["price"]) * 100.0 if item["price"] > 0 else 0.0
     gross_div_yield = reg_div_yield + spec_div_yield
 
-    div_5y = [{"year": y, "dps": round(dps_by_fy.get(y, 0.0), 4)} for y in target_years]
+    div_10y = [{"year": y, "dps": round(dps_by_fy.get(y, 0.0), 4)} for y in target_years_10y]
+    div_5y = div_10y[-5:]
     div_years_paid = sum(1 for x in div_5y if x["dps"] > 0)
+    div_years_paid_10y = sum(1 for x in div_10y if x["dps"] > 0)
     dps_vals = [x["dps"] for x in div_5y]
+    dps_vals_10y = [x["dps"] for x in div_10y]
     div_cuts = sum(1 for i in range(1, len(dps_vals)) if dps_vals[i - 1] > 0 and dps_vals[i] < dps_vals[i - 1] * 0.95)
     div_grows = sum(1 for i in range(1, len(dps_vals)) if dps_vals[i] > dps_vals[i - 1] * 1.02)
     dps_cagr = _compute_cagr([v for v in dps_vals if v > 0]) if div_years_paid >= 3 else None
+    dps_cagr_10y = _compute_cagr([v for v in dps_vals_10y if v > 0]) if div_years_paid_10y >= 6 else None
 
     payout_ratio_raw = _safe_float(latest_ann.get("DIVI_RATIO"))
     payout_ratio = round(payout_ratio_raw * 100.0, 1) if (payout_ratio_raw is not None and payout_ratio_raw <= 3.0) else (round(payout_ratio_raw, 1) if payout_ratio_raw else None)
@@ -688,11 +693,14 @@ def fetch_hk_deep_detail(
         "fcf_positive_years": fcf_positive_years,
         "fcf_history": fcf_history,
         "capex_trend_down": capex_trend_down,
+        "div_10y": div_10y,
         "div_5y": div_5y,
         "div_years_paid": div_years_paid,
+        "div_years_paid_10y": div_years_paid_10y,
         "div_cuts_5y": div_cuts,
         "div_grows_5y": div_grows,
         "dps_cagr_5y": dps_cagr,
+        "dps_cagr_10y": dps_cagr_10y,
         "payout_ratio": payout_ratio,
         "hist_yield_percentile": hist_yield_percentile,
         "profit_cv_5y": profit_cv,

@@ -48,7 +48,7 @@ WEIGHT_PRESETS = {
     },
     "defensive": {
         "label": "极度防守（吃息养老）",
-        "desc": "重仓自由现金流覆盖、低有息负债与过去5年零降息纪录",
+        "desc": "重仓自由现金流覆盖、低有息负债与近5年未降派息纪录",
         "weights": {
             "return_quality": 20,
             "cashflow": 30,

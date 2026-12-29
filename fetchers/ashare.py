@@ -492,28 +492,30 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
             else:
                 cash_to_short_debt = 9.99  # zero short-term interest debt
 
-    # 4. 5-year Dividend History (RPT_SHAREBONUS_DET per stock)
+    # 4. 10-year Dividend History (RPT_SHAREBONUS_DET per stock)
     div_rows = _fetch_datacenter(
         session,
         "RPT_SHAREBONUS_DET",
         f'(SECURITY_CODE="{code}")',
-        page_size=25,
+        page_size=60,
         sort_col="EX_DIVIDEND_DATE",
     )
-    # Build split-adjusted annual DPS by fiscal year (last 5 completed years: 2021..2025)
-    target_years = [str(as_of.year - i) for i in range(5, 0, -1)]  # e.g. 2021..2025
+    # Build split-adjusted annual DPS by fiscal year (last 10 completed years: 2016..2025)
+    target_years_10y = [str(as_of.year - i) for i in range(10, 0, -1)]  # e.g. 2016..2025
+    target_years = target_years_10y[-5:]                                # e.g. 2021..2025
     div_events = []
     for dr in div_rows:
         ex_d = str(dr.get("EX_DIVIDEND_DATE") or "")[:10]
         rep_d = str(dr.get("REPORT_DATE") or "")[:10]
         dps_10 = _safe_float(dr.get("PRETAX_BONUS_RMB"), 0.0) or 0.0
-        if not ex_d or dps_10 <= 0 or ex_d > as_of.strftime("%Y-%m-%d"):
+        split_ratio = ((_safe_float(dr.get("BONUS_RATIO"), 0.0) or 0.0) + (_safe_float(dr.get("IT_RATIO"), 0.0) or 0.0)) / 10.0
+        if not ex_d or (dps_10 <= 0 and split_ratio <= 0) or ex_d > as_of.strftime("%Y-%m-%d"):
             continue
         div_events.append({
             "ex_date": ex_d,
             "fiscal_year": rep_d[:4] if len(rep_d) >= 4 else ex_d[:4],
             "dps": dps_10 / 10.0,
-            "split_ratio": ((_safe_float(dr.get("BONUS_RATIO"), 0.0) or 0.0) + (_safe_float(dr.get("IT_RATIO"), 0.0) or 0.0)) / 10.0,
+            "split_ratio": split_ratio,
             "is_special": "特别" in str(dr.get("IMPL_PLAN_PROFILE") or ""),
         })
 
@@ -527,13 +529,17 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
         if ev["split_ratio"] > 0:
             cum_split *= (1.0 + ev["split_ratio"])
 
-    div_5y = [{"year": y, "dps": round(dps_by_fy.get(y, 0.0), 4)} for y in target_years]
+    div_10y = [{"year": y, "dps": round(dps_by_fy.get(y, 0.0), 4)} for y in target_years_10y]
+    div_5y = div_10y[-5:]
     raw_dps_vals = [round(raw_dps_by_fy.get(y, 0.0), 4) for y in target_years]
     div_years_paid = sum(1 for item in div_5y if item["dps"] > 0)
+    div_years_paid_10y = sum(1 for item in div_10y if item["dps"] > 0)
     dps_vals = [item["dps"] for item in div_5y]
+    dps_vals_10y = [item["dps"] for item in div_10y]
     div_cuts = sum(1 for i in range(1, len(dps_vals)) if dps_vals[i - 1] > 0 and dps_vals[i] < dps_vals[i - 1] * 0.95)
     div_grows = sum(1 for i in range(1, len(dps_vals)) if dps_vals[i] > dps_vals[i - 1] * 1.02)
     dps_cagr = _compute_cagr([v for v in dps_vals if v > 0]) if div_years_paid >= 3 else None
+    dps_cagr_10y = _compute_cagr([v for v in dps_vals_10y if v > 0]) if div_years_paid_10y >= 6 else None
 
     # Payout ratio (latest fiscal year regular DPS / latest EPS)
     latest_eps = _safe_float(latest_ann.get("EPSJB"))
@@ -614,11 +620,14 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
         "fcf_positive_years": fcf_positive_years,
         "fcf_history": fcf_history,
         "capex_trend_down": capex_trend_down,
+        "div_10y": div_10y,
         "div_5y": div_5y,
         "div_years_paid": div_years_paid,
+        "div_years_paid_10y": div_years_paid_10y,
         "div_cuts_5y": div_cuts,
         "div_grows_5y": div_grows,
         "dps_cagr_5y": dps_cagr,
+        "dps_cagr_10y": dps_cagr_10y,
         "payout_ratio": payout_ratio,
         "hist_yield_percentile": hist_yield_percentile,
         "profit_cv_5y": profit_cv,
