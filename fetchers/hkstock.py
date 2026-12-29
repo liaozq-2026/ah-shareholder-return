@@ -1,0 +1,660 @@
+"""Hong Kong Stock Connect (港股通) data collector with dual tax channels (港股通 & 香港账户)."""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+from typing import Any
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+import config
+from fetchers.quotes import fetch_hk_quotes_gtimg
+
+logger = logging.getLogger(__name__)
+
+
+def _build_session() -> requests.Session:
+    s = requests.Session()
+    retry = Retry(total=3, backoff_factor=0.4, status_forcelist=(429, 500, 502, 503, 504))
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=32, pool_maxsize=32)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    s.headers.update(config.HTTP_HEADERS)
+    return s
+
+
+def _safe_float(val: Any, default: float | None = None) -> float | None:
+    if val is None or val == "" or val == "-":
+        return default
+    try:
+        f = float(val)
+        return f if f == f else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _fetch_hk_dc(session: requests.Session, report_name: str, filt: str, page_size: int = 80, sort_col: str = "REPORT_DATE") -> list[dict[str, Any]]:
+    url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+    params = {
+        "reportName": report_name,
+        "columns": "ALL",
+        "pageSize": str(page_size),
+        "pageNumber": "1",
+        "filter": filt,
+        "sortColumns": sort_col,
+        "sortTypes": "-1",
+    }
+    try:
+        r = session.get(url, params=params, timeout=config.REQUEST_TIMEOUT)
+        if r.status_code != 200:
+            return []
+        return (r.json().get("result") or {}).get("data") or []
+    except Exception:
+        return []
+
+
+def _fetch_hk_monthly_prices(session: requests.Session, code: str, limit: int = 60) -> list[float]:
+    sym = f"hk{code.zfill(5)}"
+    url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={sym},month,,,{limit},qfq"
+    try:
+        r = session.get(url, timeout=8)
+        d = (r.json().get("data") or {}).get(sym) or {}
+        klines = d.get("qfqmonth") or d.get("month") or []
+        return [float(row[2]) for row in klines if len(row) >= 3]
+    except Exception:
+        return []
+
+
+def _is_financial(industry: str, org_type: str = "") -> bool:
+    txt = f"{industry} {org_type}"
+    return any(kw in txt for kw in config.FINANCIAL_INDUSTRY_KEYWORDS)
+
+
+def _is_cyclical(industry: str) -> bool:
+    return any(kw in (industry or "") for kw in config.CYCLICAL_INDUSTRY_KEYWORDS)
+
+
+def _compute_cagr(values_chrono: list[float]) -> float | None:
+    clean = [v for v in values_chrono if v is not None]
+    if len(clean) < 2:
+        return None
+    start, end = clean[0], clean[-1]
+    n = len(clean) - 1
+    if start <= 0 or end <= 0 or n <= 0:
+        return None
+    return round(((end / start) ** (1.0 / n) - 1.0) * 100.0, 2)
+
+
+def fetch_hk_stock_connect_spot(session: requests.Session) -> dict[str, dict[str, Any]]:
+    """Fetch Southbound Stock Connect (港股通) eligible universe from EastMoney DC + live quotes via qt.gtimg.cn."""
+    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    # 1. Discover latest trade date for Southbound Stock Connect holdings
+    r0 = session.get(url, params={
+        "reportName": "RPT_MUTUAL_STOCK_HOLDRANKS",
+        "columns": "TRADE_DATE",
+        "pageSize": "1",
+        "pageNumber": "1",
+        "filter": '(INTERVAL_TYPE="1")(RN=1)',
+        "sortColumns": "TRADE_DATE",
+        "sortTypes": "-1",
+        "source": "WEB",
+        "client": "WEB",
+    }, timeout=config.REQUEST_TIMEOUT)
+    r0.raise_for_status()
+    rows0 = (r0.json().get("result") or {}).get("data") or []
+    latest_dt = str(rows0[0]["TRADE_DATE"])[:10] if rows0 else ""
+
+    codes: list[str] = []
+    if latest_dt:
+        page = 1
+        while page <= 5:
+            rp = session.get(url, params={
+                "reportName": "RPT_MUTUAL_STOCK_HOLDRANKS",
+                "columns": "SECURITY_CODE,SECURITY_NAME",
+                "pageSize": "500",
+                "pageNumber": str(page),
+                "filter": f'(INTERVAL_TYPE="1")(RN=1)(TRADE_DATE=\'{latest_dt}\')',
+                "sortColumns": "HOLD_MARKET_CAP",
+                "sortTypes": "-1",
+                "source": "WEB",
+                "client": "WEB",
+            }, timeout=config.REQUEST_TIMEOUT)
+            rp.raise_for_status()
+            res = rp.json().get("result") or {}
+            rows = res.get("data") or []
+            if not rows:
+                break
+            for row in rows:
+                c = str(row.get("SECURITY_CODE") or "").strip().zfill(5)
+                if c.isdigit():
+                    codes.append(c)
+            if page >= int(res.get("pages") or 1):
+                break
+            page += 1
+
+    # Always include major HK blue-chips / local cash cows (even if temporarily outside Southbound) or verify Stock Connect
+    # Note: keep pure Stock Connect list here; fetch live quotes in batch via qt.gtimg.cn
+    raw_quotes = fetch_hk_quotes_gtimg(codes)
+    stocks: dict[str, dict[str, Any]] = {}
+    for code, q in raw_quotes.items():
+        if q["price"] < config.HK_MIN_PRICE_HKD:
+            continue
+        if q["market_cap"] < config.HK_MIN_MCAP_HKD or q["turnover"] < config.HK_MIN_TURNOVER_HKD:
+            continue
+        stocks[code] = {
+            **q,
+            "secucode": f"{code}.HK",
+            "market": "HK",
+            "industry": "其他",
+        }
+
+    logger.info("HK Stock Connect investable universe (as of %s, >=50亿港元 & 活跃): %d stocks", latest_dt, len(stocks))
+    return stocks
+
+
+def _parse_hk_dividend_hkd(plan_explain: str, cny_to_hkd: float, usd_to_hkd: float) -> tuple[float, bool]:
+    """Parse HK dividend announcement string into HKD per share and detect special dividend."""
+    if not plan_explain:
+        return 0.0, False
+    is_special = ("特别" in plan_explain) or ("特別" in plan_explain)
+
+    # Ignore non-cash / stock-only plans unless cash dividend is stated
+    if "不派息" in plan_explain or "不分配" in plan_explain:
+        return 0.0, is_special
+
+    # 1. Explicit HKD equivalent inside parentheses: "(相当于港币2.9003元)" or "每股派港元0.783194元"
+    m_equiv = re.search(r"相当于(?:港币|港元)\s*([0-9]+(?:\.[0-9]+)?)\s*元", plan_explain)
+    if m_equiv:
+        return float(m_equiv.group(1)), is_special
+
+    # Sum all explicit HKD payouts in the same announcement (e.g. final + special in one line, split if possible)
+    hkd_matches = re.findall(r"(?:每股|每[十百千万]?股)?派(?:发|现金|特别股息)?(?:港币|港元)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:元|仙)?", plan_explain)
+    if hkd_matches:
+        # Handle "仙" (cents) if explicitly written right after
+        total = 0.0
+        for m in re.finditer(r"派(?:发|现金|特别股息|息)?(?:港币|港元)\s*([0-9]+(?:\.[0-9]+)?)\s*(元|仙)?", plan_explain):
+            val = float(m.group(1))
+            unit = m.group(2) or "元"
+            total += val / 100.0 if unit == "仙" else val
+        if total > 0:
+            return total, is_special
+
+    # 2. Fallback: RMB dividend -> convert with live CNY->HKD
+    rmb_matches = re.findall(r"派(?:发|现金|特别股息|息)?(?:人民币)\s*([0-9]+(?:\.[0-9]+)?)\s*元", plan_explain)
+    if rmb_matches:
+        return sum(float(x) for x in rmb_matches) * cny_to_hkd, is_special
+
+    # 3. Fallback: USD dividend -> convert with live USD->HKD
+    usd_matches = re.findall(r"派(?:发|现金|特别股息|息)?(?:美元)\s*([0-9]+(?:\.[0-9]+)?)\s*元", plan_explain)
+    if usd_matches:
+        return sum(float(x) for x in usd_matches) * usd_to_hkd, is_special
+
+    # 4. Fallback: GBP / EUR / JPY rare cases
+    gbp_matches = re.findall(r"派(?:发|现金|息)?(?:英镑)\s*([0-9]+(?:\.[0-9]+)?)\s*元", plan_explain)
+    if gbp_matches:
+        return sum(float(x) for x in gbp_matches) * (usd_to_hkd * 1.26), is_special
+
+    return 0.0, is_special
+
+
+def _classify_hk_tax_tier(code: str, reg_place: str, org_name: str) -> str:
+    """Classify HK stock into h_share / red_chip_prc / hk_non_prc for Stock Connect vs HK Account tax."""
+    if code in config.PRC_RESIDENT_RED_CHIPS:
+        return "red_chip_prc"
+
+    rp = (reg_place or "").strip()
+    # Mainland China incorporated -> H-share
+    offshore_markers = ("香港", "澳门", "台湾", "开曼", "百慕大", "英属", "维尔京", "新加坡", "英国", "美国", "泽西", "加拿大", "卢森堡", "日本", "瑞士")
+    if ("中国" in rp or "中华人民" in rp or "北京" in rp or "上海" in rp or "广东" in rp or "深圳" in rp or "浙江" in rp or "江苏" in rp or "山东" in rp or "福建" in rp or "四川" in rp) and not any(m in rp for m in offshore_markers):
+        return "h_share"
+    if "股份有限公司" in (org_name or "") and not any(m in rp for m in offshore_markers):
+        return "h_share"
+
+    return "hk_non_prc"
+
+
+def _fetch_stage1_indicator(session: requests.Session, base: dict[str, Any]) -> dict[str, Any]:
+    """Quick stage-1 fetch of HK main financial indicators for candidate pre-screening."""
+    rows = _fetch_hk_dc(
+        session,
+        "RPT_HKF10_FN_MAININDICATOR",
+        f'(SECUCODE="{base["secucode"]}")',
+        page_size=14,
+        sort_col="REPORT_DATE",
+    )
+    annuals = [x for x in rows if str(x.get("DATE_TYPE_CODE")) == "001"][:6]
+    latest_any = rows[0] if rows else {}
+    latest_ann = annuals[0] if annuals else latest_any
+
+    div_rate = _safe_float(latest_any.get("DIVIDEND_RATE"), 0.0) or _safe_float(latest_ann.get("DIVIDEND_RATE"), 0.0) or 0.0
+    return {
+        **base,
+        "_main_rows": rows,
+        "_main_annuals": annuals,
+        "org_type": str(latest_any.get("ORG_TYPE") or ""),
+        "em_div_rate": round(div_rate, 2),
+        "em_dps_hkd": _safe_float(latest_any.get("DPS_HKD"), 0.0) or 0.0,
+    }
+
+
+def _pivot_hk_statement(rows: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    """Group EastMoney HK vertical statement rows by REPORT_DATE -> {STD_ITEM_NAME: AMOUNT}."""
+    by_dt: dict[str, dict[str, float]] = defaultdict(dict)
+    for r in rows:
+        dt = str(r.get("REPORT_DATE") or "")[:10]
+        name = str(r.get("STD_ITEM_NAME") or "").strip()
+        amt = _safe_float(r.get("AMOUNT"))
+        if dt and name and amt is not None:
+            by_dt[dt][name] = amt
+    return dict(by_dt)
+
+
+def fetch_hk_deep_detail(
+    session: requests.Session, item: dict[str, Any], macro: dict[str, Any], as_of: datetime
+) -> dict[str, Any]:
+    """Fetch full 5Y dividends, cashflow/buybacks, balance sheet, tax tier, and 5Y price range for one HK stock."""
+    code = item["code"]
+    secucode = item["secucode"]
+    cny_to_hkd = macro["cny_to_hkd"]
+    usd_to_hkd = macro["usd_to_hkd"]
+
+    main_rows = item.pop("_main_rows", [])
+    annuals = item.pop("_main_annuals", [])
+    latest_any = main_rows[0] if main_rows else {}
+    latest_ann = annuals[0] if annuals else latest_any
+
+    # 1. Org profile (for tax classification + clean industry)
+    prof_rows = _fetch_hk_dc(session, "RPT_HKF10_INFO_ORGPROFILE", f'(SECUCODE="{secucode}")', page_size=1, sort_col="LISTING_DATE")
+    prof = prof_rows[0] if prof_rows else {}
+    reg_place = str(prof.get("REG_PLACE") or "")
+    org_name = str(prof.get("ORG_NAME") or item["name"])
+    belong_ind = str(prof.get("BELONG_INDUSTRY") or item["industry"]).strip()
+    if belong_ind:
+        item["industry"] = belong_ind
+
+    fin_flag = _is_financial(item["industry"], item.get("org_type", ""))
+    tax_tier = _classify_hk_tax_tier(code, reg_place, org_name)
+    sc_tax_rate, hk_tax_rate, tax_label = config.HK_TAX_RULES[tax_tier]
+
+    # 2. 5-year revenue, profit, ROE, ROIC from MAININDICATOR (all in CNY)
+    ann_chrono = list(reversed(annuals[:5]))
+    rev_series = [_safe_float(x.get("OPERATE_INCOME")) for x in ann_chrono]
+    np_series = [_safe_float(x.get("HOLDER_PROFIT")) for x in ann_chrono]
+    roe_series = [_safe_float(x.get("ROE_YEARLY")) or _safe_float(x.get("ROE_AVG")) for x in ann_chrono]
+    roe_series = [v for v in roe_series if v is not None]
+    roic_series = [_safe_float(x.get("ROIC_YEARLY")) for x in ann_chrono if _safe_float(x.get("ROIC_YEARLY")) is not None]
+
+    rev_cagr = _compute_cagr([v for v in rev_series if v is not None])
+    np_cagr = _compute_cagr([v for v in np_series if v is not None])
+    latest_rev_yoy = _safe_float(latest_any.get("OPERATE_INCOME_YOY"))
+    latest_np_yoy = _safe_float(latest_any.get("HOLDER_PROFIT_YOY"))
+    roe_latest = _safe_float(latest_ann.get("ROE_YEARLY")) or _safe_float(latest_ann.get("ROE_AVG"))
+    roe_3y_avg = round(sum(roe_series[-3:]) / len(roe_series[-3:]), 2) if roe_series else roe_latest
+    roic_latest = _safe_float(latest_ann.get("ROIC_YEARLY"))
+    roic_3y_avg = round(sum(roic_series[-3:]) / len(roic_series[-3:]), 2) if roic_series else roic_latest
+    debt_asset_ratio = _safe_float(latest_any.get("DEBT_ASSET_RATIO")) or _safe_float(latest_ann.get("DEBT_ASSET_RATIO"))
+
+    # Profit volatility & peak check
+    np_valid = [v for v in np_series if v is not None]
+    profit_cv = None
+    profit_at_peak = False
+    if len(np_valid) >= 4:
+        mean_np = sum(np_valid) / len(np_valid)
+        if mean_np > 0:
+            std_np = (sum((v - mean_np) ** 2 for v in np_valid) / len(np_valid)) ** 0.5
+            profit_cv = round(std_np / mean_np, 3)
+            if np_valid[-1] >= max(np_valid) * 0.95 and (max(np_valid) / max(min(np_valid), 1.0) > 2.2):
+                profit_at_peak = True
+
+    # 3. 5-year Dividend History (RPT_HKF10_INFO_DIVIDEND)
+    div_rows = _fetch_hk_dc(session, "RPT_HKF10_INFO_DIVIDEND", f'(SECUCODE="{secucode}")', page_size=40, sort_col="EX_DIVIDEND_DATE")
+    ttm_start = (as_of - timedelta(days=365)).strftime("%Y-%m-%d")
+    today_str = as_of.strftime("%Y-%m-%d")
+    target_years = [str(as_of.year - i) for i in range(5, 0, -1)]  # e.g. 2021..2025
+
+    ttm_reg_dps_hkd = 0.0
+    ttm_spec_dps_hkd = 0.0
+    dps_by_fy: dict[str, float] = defaultdict(float)
+
+    for dr in div_rows:
+        ex_d = str(dr.get("EX_DIVIDEND_DATE") or "")[:10]
+        plan = str(dr.get("PLAN_EXPLAIN") or "")
+        period = str(dr.get("ASSIGN_PERIOD") or "")
+        if not ex_d or ex_d > today_str:
+            continue
+
+        hkd_amt, is_spec = _parse_hk_dividend_hkd(plan, cny_to_hkd, usd_to_hkd)
+        if "特别" in period or "特別" in period:
+            is_spec = True
+        if hkd_amt <= 0:
+            continue
+
+        if ex_d >= ttm_start:
+            if is_spec:
+                ttm_spec_dps_hkd += hkd_amt
+            else:
+                ttm_reg_dps_hkd += hkd_amt
+
+        # Assign to fiscal year from ASSIGN_PERIOD (e.g. "2025末期" -> "2025")
+        m_yr = re.search(r"(20\d{2})", period)
+        fy = m_yr.group(1) if m_yr else ex_d[:4]
+        dps_by_fy[fy] += hkd_amt
+
+    # If parsing missed TTM dividends but EastMoney has DPS_HKD > 0, use EastMoney fallback conservatively
+    if ttm_reg_dps_hkd + ttm_spec_dps_hkd == 0 and item.get("em_dps_hkd", 0) > 0:
+        ttm_reg_dps_hkd = item["em_dps_hkd"]
+
+    ttm_total_dps_hkd = ttm_reg_dps_hkd + ttm_spec_dps_hkd
+    reg_div_yield = (ttm_reg_dps_hkd / item["price"]) * 100.0 if item["price"] > 0 else 0.0
+    spec_div_yield = (ttm_spec_dps_hkd / item["price"]) * 100.0 if item["price"] > 0 else 0.0
+    gross_div_yield = reg_div_yield + spec_div_yield
+
+    div_5y = [{"year": y, "dps": round(dps_by_fy.get(y, 0.0), 4)} for y in target_years]
+    div_years_paid = sum(1 for x in div_5y if x["dps"] > 0)
+    dps_vals = [x["dps"] for x in div_5y]
+    div_cuts = sum(1 for i in range(1, len(dps_vals)) if dps_vals[i - 1] > 0 and dps_vals[i] < dps_vals[i - 1] * 0.95)
+    div_grows = sum(1 for i in range(1, len(dps_vals)) if dps_vals[i] > dps_vals[i - 1] * 1.02)
+    dps_cagr = _compute_cagr([v for v in dps_vals if v > 0]) if div_years_paid >= 3 else None
+
+    payout_ratio_raw = _safe_float(latest_ann.get("DIVI_RATIO"))
+    payout_ratio = round(payout_ratio_raw * 100.0, 1) if (payout_ratio_raw is not None and payout_ratio_raw <= 3.0) else (round(payout_ratio_raw, 1) if payout_ratio_raw else None)
+
+    # 4. Cash Flow Statement (CNY normalized by EastMoney -> convert buyback to HKD for yield!)
+    cf_rows = _fetch_hk_dc(session, "RPT_HKF10_FN_CASHFLOW_PC", f'(SECUCODE="{secucode}")', page_size=260, sort_col="REPORT_DATE")
+    cf_ann_rows = [r for r in cf_rows if str(r.get("DATE_TYPE_CODE")) == "001"]
+    cf_ann_map = _pivot_hk_statement(cf_ann_rows)
+    cf_all_map = _pivot_hk_statement(cf_rows)
+
+    ann_dates = sorted(cf_ann_map.keys(), reverse=True)[:4]
+    ocf_3y_list: list[float] = []
+    fcf_3y_list: list[float] = []
+    fcf_history: list[dict[str, Any]] = []
+
+    def _extract_cf_metrics(d: dict[str, float]) -> tuple[float | None, float, float, float, float]:
+        ocf = d.get("经营业务现金净额")
+        capex = abs(d.get("购建固定资产", 0.0)) + abs(d.get("购建无形资产及其他资产", 0.0))
+        buyback = abs(d.get("回购股份", 0.0))
+        issuance = max(0.0, d.get("发行股份", 0.0))
+        div_paid = abs(d.get("已付股息(融资)", 0.0))
+        return ocf, capex, buyback, issuance, div_paid
+
+    for dt in reversed(ann_dates):
+        ocf, capex, _, _, _ = _extract_cf_metrics(cf_ann_map[dt])
+        if ocf is not None:
+            fcf = ocf - capex
+            ocf_3y_list.append(ocf)
+            fcf_3y_list.append(fcf)
+            fcf_history.append({"year": dt[:4], "ocf": round(ocf / 1e8, 2), "fcf": round(fcf / 1e8, 2), "capex": round(capex / 1e8, 2)})
+
+    capex_trend_down = False
+    if len(fcf_history) >= 3:
+        capexes = [h["capex"] for h in fcf_history]
+        if max(capexes[:-1]) > 0 and capexes[-1] < max(capexes[:-1]) * 0.85:
+            capex_trend_down = True
+
+    ocf_ttm = _safe_float(latest_ann.get("NETCASH_OPERATE"))
+    capex_ttm = None
+    fcf_ttm = None
+    buyback_ttm_cny = 0.0
+    issuance_ttm_cny = 0.0
+    div_paid_ttm_cny = 0.0
+
+    if ann_dates:
+        lat_ann_dt = ann_dates[0]
+        ocf_a, cap_a, bb_a, iss_a, div_a = _extract_cf_metrics(cf_ann_map[lat_ann_dt])
+        ocf_ttm, capex_ttm = ocf_a, cap_a
+        buyback_ttm_cny, issuance_ttm_cny, div_paid_ttm_cny = bb_a, iss_a, div_a
+
+        # Attempt TTM upgrade using latest interim (002) or Q3 (004) if newer than latest annual
+        all_dates = sorted(cf_all_map.keys(), reverse=True)
+        if all_dates and all_dates[0] > lat_ann_dt:
+            d_cur = all_dates[0]
+            d_prev = f"{int(d_cur[:4]) - 1}{d_cur[4:]}"
+            if d_prev in cf_all_map and ocf_a is not None:
+                ocf_c, cap_c, bb_c, iss_c, div_c = _extract_cf_metrics(cf_all_map[d_cur])
+                ocf_p, cap_p, bb_p, iss_p, div_p = _extract_cf_metrics(cf_all_map[d_prev])
+                if ocf_c is not None and ocf_p is not None:
+                    ocf_ttm = ocf_a + ocf_c - ocf_p
+                    if cap_c > 0 and cap_p > 0:
+                        capex_ttm = max(0.0, cap_a + cap_c - cap_p)
+                    # Only apply TTM adjustment when BOTH current & prior interim explicitly disclose the line
+                    if bb_c > 0 and bb_p > 0:
+                        buyback_ttm_cny = max(0.0, bb_a + bb_c - bb_p)
+                    if iss_c > 0 and iss_p > 0:
+                        issuance_ttm_cny = max(0.0, iss_a + iss_c - iss_p)
+                    if div_c > 0 and div_p > 0:
+                        div_paid_ttm_cny = max(0.0, div_a + div_c - div_p)
+
+        if ocf_ttm is not None and capex_ttm is not None:
+            fcf_ttm = ocf_ttm - capex_ttm
+
+    # Convert CNY buybacks to HKD to compute Buyback Yield over HKD market cap
+    # For HK banks/insurers, IFRS "发行股份" commonly includes perpetual AT1 capital securities, not common equity dilution
+    gross_buyback_hkd = buyback_ttm_cny * cny_to_hkd
+    effective_issuance_cny = 0.0 if fin_flag else issuance_ttm_cny
+    net_buyback_hkd = max(0.0, (buyback_ttm_cny - effective_issuance_cny)) * cny_to_hkd
+    gross_buyback_yield = (gross_buyback_hkd / item["market_cap"]) * 100.0 if item["market_cap"] > 0 else 0.0
+    net_buyback_yield = (net_buyback_hkd / item["market_cap"]) * 100.0 if item["market_cap"] > 0 else 0.0
+    dilution_ratio = ((effective_issuance_cny * cny_to_hkd) / item["market_cap"]) * 100.0 if (effective_issuance_cny > 0 and item["market_cap"] > 0) else 0.0
+
+    # Dual-channel after-tax Shareholder Returns (Buybacks are 0% tax in BOTH channels!)
+    # Stock Connect (港股通)
+    sc_reg_div_yield = reg_div_yield * (1.0 - sc_tax_rate)
+    sc_tot_div_yield = gross_div_yield * (1.0 - sc_tax_rate)
+    sc_sr_regular = sc_reg_div_yield + net_buyback_yield
+    sc_sr_total = sc_tot_div_yield + net_buyback_yield
+
+    # HK Local Account (香港本地证券账户)
+    hk_reg_div_yield = reg_div_yield * (1.0 - hk_tax_rate)
+    hk_tot_div_yield = gross_div_yield * (1.0 - hk_tax_rate)
+    hk_sr_regular = hk_reg_div_yield + net_buyback_yield
+    hk_sr_total = hk_tot_div_yield + net_buyback_yield
+
+    # Pre-tax
+    pretax_sr_regular = reg_div_yield + net_buyback_yield
+    pretax_sr_total = gross_div_yield + net_buyback_yield
+
+    # 5. Balance Sheet (non-financial interest-bearing debt, cash, contract liabilities)
+    interest_debt_ratio = None
+    net_debt_to_equity = None
+    cash_to_short_debt = None
+    contract_liab_ratio = None
+    goodwill_ratio = None
+
+    if not fin_flag:
+        bs_rows = _fetch_hk_dc(session, "RPT_HKF10_FN_BALANCE_PC", f'(SECUCODE="{secucode}")', page_size=140, sort_col="REPORT_DATE")
+        bs_map = _pivot_hk_statement(bs_rows)
+        if bs_map:
+            lat_bs = bs_map[sorted(bs_map.keys(), reverse=True)[0]]
+            tot_assets = lat_bs.get("总资产") or _safe_float(latest_any.get("TOTAL_ASSETS"))
+            tot_liab = lat_bs.get("总负债") or _safe_float(latest_any.get("TOTAL_LIABILITIES"))
+            tot_eq = (tot_assets - tot_liab) if (tot_assets and tot_liab is not None) else _safe_float(latest_any.get("TOTAL_PARENT_EQUITY"))
+
+            cash = (lat_bs.get("现金及等价物", 0.0) or 0.0) + (lat_bs.get("短期存款", 0.0) or 0.0)
+            short_debt = (
+                (lat_bs.get("短期贷款", 0.0) or 0.0)
+                + (lat_bs.get("融资租赁负债(流动)", 0.0) or 0.0)
+                + (lat_bs.get("一年内到期长期负债", 0.0) or 0.0)
+            )
+            long_debt = (
+                (lat_bs.get("长期贷款", 0.0) or 0.0)
+                + (lat_bs.get("应付票据(非流动)", 0.0) or 0.0)
+                + (lat_bs.get("应付债券", 0.0) or 0.0)
+                + (lat_bs.get("融资租赁负债(非流动)", 0.0) or 0.0)
+                + (lat_bs.get("可换股债券", 0.0) or 0.0)
+            )
+            interest_debt = short_debt + long_debt
+            contract_liab = (lat_bs.get("合同负债", 0.0) or 0.0) + (lat_bs.get("预收款项", 0.0) or 0.0)
+            goodwill = lat_bs.get("商誉", 0.0) or 0.0
+
+            if tot_assets and tot_assets > 0:
+                if debt_asset_ratio is None and tot_liab is not None:
+                    debt_asset_ratio = round(tot_liab / tot_assets * 100.0, 2)
+                interest_debt_ratio = round(interest_debt / tot_assets * 100.0, 2)
+                contract_liab_ratio = round(contract_liab / tot_assets * 100.0, 2)
+            if tot_eq and tot_eq > 0:
+                net_debt_to_equity = round((interest_debt - cash) / tot_eq * 100.0, 2)
+                goodwill_ratio = round(goodwill / tot_eq * 100.0, 2)
+            cash_to_short_debt = round(cash / short_debt, 2) if short_debt > 0 else 9.99
+
+    # 6. Return coverage & OCF/NP (all in CNY -> currency cancels out cleanly!)
+    implied_div_cny = (item["market_cap"] / cny_to_hkd) * (gross_div_yield / 100.0)
+    est_div_cny = max(div_paid_ttm_cny, implied_div_cny)
+    tot_return_cash_cny = est_div_cny + buyback_ttm_cny
+    fcf_coverage = None
+    if not fin_flag and fcf_ttm is not None and tot_return_cash_cny > 0:
+        fcf_coverage = round(min(20.0, max(-20.0, fcf_ttm / tot_return_cash_cny)), 2)
+
+    np_3y_list = [v for v in np_series[-3:] if v is not None]
+    ocf_to_np_3y = None
+    if not fin_flag and ocf_3y_list and np_3y_list:
+        n_min = min(len(ocf_3y_list), len(np_3y_list))
+        sum_np = sum(np_3y_list[-n_min:])
+        if sum_np > 0:
+            ocf_to_np_3y = round(sum(ocf_3y_list[-n_min:]) / sum_np, 2)
+
+    fcf_positive_years = sum(1 for f in fcf_3y_list[-3:] if f > 0)
+
+    # 7. Historical 5-year yield percentile
+    monthly_prices = _fetch_hk_monthly_prices(session, code, limit=60)
+    hist_yield_percentile = None
+    if monthly_prices and ttm_total_dps_hkd > 0:
+        yields_hist = []
+        n_p = len(monthly_prices)
+        for idx, p in enumerate(monthly_prices):
+            if p <= 0:
+                continue
+            yr_idx = min(4, int(idx / max(1, n_p / 5)))
+            yr_dps = dps_vals[yr_idx] if dps_vals[yr_idx] > 0 else ttm_total_dps_hkd
+            yields_hist.append(yr_dps / p * 100.0)
+        if len(yields_hist) >= 12:
+            below = sum(1 for y in yields_hist if y <= gross_div_yield)
+            hist_yield_percentile = round(below / len(yields_hist) * 100.0, 1)
+
+    return {
+        **item,
+        "org_name": org_name,
+        "reg_place": reg_place,
+        "tax_tier": tax_tier,
+        "tax_label": tax_label,
+        "sc_tax_rate": round(sc_tax_rate * 100.0, 1),
+        "hk_tax_rate": round(hk_tax_rate * 100.0, 1),
+        "is_financial": fin_flag,
+        "is_cyclical": _is_cyclical(item["industry"]),
+        "report_date": str(latest_any.get("REPORT_DATE") or "")[:10],
+        "ttm_regular_dps": round(ttm_reg_dps_hkd, 4),
+        "ttm_special_dps": round(ttm_spec_dps_hkd, 4),
+        "ttm_total_dps": round(ttm_total_dps_hkd, 4),
+        "div_yield_ttm": round(gross_div_yield, 2),
+        "regular_div_yield_ttm": round(reg_div_yield, 2),
+        "special_div_yield_ttm": round(spec_div_yield, 2),
+        "gross_buyback_hkd": round(gross_buyback_hkd, 2),
+        "net_buyback_hkd": round(net_buyback_hkd, 2),
+        "gross_buyback_yield_ttm": round(gross_buyback_yield, 2),
+        "buyback_yield_ttm": round(net_buyback_yield, 2),
+        # Pre-tax & dual-channel after-tax yields
+        "shareholder_return_pretax": round(pretax_sr_total, 2),
+        "shareholder_return_pretax_regular": round(pretax_sr_regular, 2),
+        "shareholder_return_sc": round(sc_sr_total, 2),             # 港股通税后
+        "shareholder_return_sc_regular": round(sc_sr_regular, 2),
+        "shareholder_return_hk": round(hk_sr_total, 2),             # 香港账户税后
+        "shareholder_return_hk_regular": round(hk_sr_regular, 2),
+        "div_yield_sc": round(sc_tot_div_yield, 2),
+        "div_yield_hk": round(hk_tot_div_yield, 2),
+        # Default primary field (HK account after-tax; UI & scorer support both SC and HK seamlessly)
+        "shareholder_return_ttm": round(hk_sr_total, 2),
+        "shareholder_return_regular": round(hk_sr_regular, 2),
+        "rev_cagr_5y": rev_cagr,
+        "np_cagr_5y": np_cagr,
+        "knp_cagr_5y": np_cagr,
+        "rev_yoy_latest": round(latest_rev_yoy, 2) if latest_rev_yoy is not None else None,
+        "np_yoy_latest": round(latest_np_yoy, 2) if latest_np_yoy is not None else None,
+        "knp_yoy_latest": round(latest_np_yoy, 2) if latest_np_yoy is not None else None,
+        "roe_latest": round(roe_latest, 2) if roe_latest is not None else None,
+        "roe_3y_avg": roe_3y_avg,
+        "roic_latest": round(roic_latest, 2) if roic_latest is not None else None,
+        "roic_3y_avg": roic_3y_avg,
+        "debt_asset_ratio": round(debt_asset_ratio, 2) if debt_asset_ratio is not None else None,
+        "interest_debt_ratio": interest_debt_ratio,
+        "net_debt_to_equity": net_debt_to_equity,
+        "cash_to_short_debt": cash_to_short_debt,
+        "contract_liab_ratio": contract_liab_ratio,
+        "goodwill_ratio": goodwill_ratio,
+        "ocf_ttm_b": round(ocf_ttm / 1e8, 2) if ocf_ttm is not None else None,     # 亿元(RMB口径)
+        "fcf_ttm_b": round(fcf_ttm / 1e8, 2) if fcf_ttm is not None else None,
+        "capex_ttm_b": round(capex_ttm / 1e8, 2) if capex_ttm is not None else None,
+        "fcf_coverage": fcf_coverage,
+        "ocf_to_np_3y": ocf_to_np_3y,
+        "fcf_positive_years": fcf_positive_years,
+        "fcf_history": fcf_history,
+        "capex_trend_down": capex_trend_down,
+        "div_5y": div_5y,
+        "div_years_paid": div_years_paid,
+        "div_cuts_5y": div_cuts,
+        "div_grows_5y": div_grows,
+        "dps_cagr_5y": dps_cagr,
+        "payout_ratio": payout_ratio,
+        "hist_yield_percentile": hist_yield_percentile,
+        "profit_cv_5y": profit_cv,
+        "profit_at_peak": profit_at_peak,
+        "dilution_ratio": round(dilution_ratio, 2),
+        "fin_metrics": {},
+    }
+
+
+def collect_hk_dataset(macro: dict[str, Any], as_of: datetime | None = None) -> dict[str, Any]:
+    """Run HK Stock Connect scan -> pre-screen via gtimg yield & market cap -> deep fundamental & buyback collection."""
+    as_of = as_of or datetime.now()
+    t0 = time.time()
+    session = _build_session()
+
+    spot = fetch_hk_stock_connect_spot(session)
+    spot_list = list(spot.values())
+
+    # Pre-select candidates: top 130 by live gtimg dividend yield UNION top 80 by market cap (captures buyback giants)
+    by_div = sorted(
+        [x for x in spot_list if (x.get("gtimg_div_yield") or 0) <= 25.0],
+        key=lambda x: x.get("gtimg_div_yield") or 0.0,
+        reverse=True,
+    )
+    by_mcap = sorted(spot_list, key=lambda x: x["market_cap"], reverse=True)
+
+    cand_map: dict[str, dict[str, Any]] = {}
+    for x in by_div[:130]:
+        cand_map[x["code"]] = x
+    for x in by_mcap[:100]:
+        cand_map[x["code"]] = x
+        if len(cand_map) >= config.HK_DEEP_CANDIDATES:
+            break
+
+    pre_candidates = list(cand_map.values())
+    logger.info("HK Stock Connect investable=%d, deep_candidates=%d", len(spot_list), len(pre_candidates))
+
+    def _full_one(base: dict[str, Any]) -> dict[str, Any]:
+        s1 = _fetch_stage1_indicator(session, base)
+        return fetch_hk_deep_detail(session, s1, macro, as_of)
+
+    detailed: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=config.MAX_WORKERS) as pool:
+        futs = {pool.submit(_full_one, c): c["code"] for c in pre_candidates}
+        for fut in as_completed(futs):
+            try:
+                res = fut.result()
+                if res["shareholder_return_pretax"] <= 25.0:
+                    detailed.append(res)
+            except Exception as exc:
+                logger.warning("HK deep fetch failed for %s: %s", futs[fut], exc)
+
+    logger.info("HK deep collection finished: %d stocks in %.1fs", len(detailed), time.time() - t0)
+    return {
+        "universe_count": len(spot_list),
+        "deep_analyzed_count": len(detailed),
+        "candidates": detailed,
+    }
