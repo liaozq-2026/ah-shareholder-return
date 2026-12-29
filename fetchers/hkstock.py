@@ -257,10 +257,77 @@ def _pivot_hk_statement(rows: list[dict[str, Any]]) -> dict[str, dict[str, float
     return dict(by_dt)
 
 
+def fetch_hk_batch_ttm_buybacks(
+    session: requests.Session, macro: dict[str, Any], as_of: datetime
+) -> dict[str, dict[str, Any]]:
+    """Batch-fetch ALL Hong Kong daily share repurchases (RPT_HK_BUYBACK) over the exact past 365 days."""
+    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    start_str = (as_of - timedelta(days=365)).strftime("%Y-%m-%d")
+    end_str = as_of.strftime("%Y-%m-%d")
+    fx_map = {
+        "HKD": 1.0,
+        "CNY": macro.get("cny_to_hkd", 1.15),
+        "RMB": macro.get("cny_to_hkd", 1.15),
+        "USD": macro.get("usd_to_hkd", 7.80),
+        "GBP": macro.get("gbp_to_hkd", 9.95),
+        "EUR": macro.get("usd_to_hkd", 7.80) * 1.08,
+    }
+
+    def _fetch_page(page_num: int) -> tuple[int, list[dict[str, Any]]]:
+        r = session.get(url, params={
+            "reportName": "RPT_HK_BUYBACK",
+            "columns": "SECURITY_CODE,TRADE_DATE,REPO_AMT,REPO_NUM_PCG,CURRENCY",
+            "pageSize": "500",
+            "pageNumber": str(page_num),
+            "filter": f"(TRADE_DATE>='{start_str}')(TRADE_DATE<='{end_str}')",
+            "sortColumns": "TRADE_DATE",
+            "sortTypes": "-1",
+        }, timeout=config.REQUEST_TIMEOUT)
+        r.raise_for_status()
+        res = r.json().get("result") or {}
+        return int(res.get("pages") or 1), (res.get("data") or [])
+
+    agg: dict[str, dict[str, Any]] = defaultdict(lambda: {"amt_hkd": 0.0, "days": 0, "latest_date": "", "share_pct": 0.0})
+    try:
+        total_pages, rows1 = _fetch_page(1)
+        all_rows = list(rows1)
+        if total_pages > 1:
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                futs = [pool.submit(_fetch_page, p) for p in range(2, min(total_pages, 60) + 1)]
+                for fut in as_completed(futs):
+                    try:
+                        _, rows_p = fut.result()
+                        all_rows.extend(rows_p)
+                    except Exception:
+                        pass
+        for row in all_rows:
+            code = str(row.get("SECURITY_CODE") or "").strip().zfill(5)
+            amt = _safe_float(row.get("REPO_AMT"), 0.0) or 0.0
+            if not code or amt <= 0:
+                continue
+            cur = str(row.get("CURRENCY") or "HKD").upper().strip()
+            fx = fx_map.get(cur, 1.0)
+            dt = str(row.get("TRADE_DATE") or "")[:10]
+            agg[code]["amt_hkd"] += amt * fx
+            agg[code]["days"] += 1
+            agg[code]["share_pct"] += _safe_float(row.get("REPO_NUM_PCG"), 0.0) or 0.0
+            if dt > agg[code]["latest_date"]:
+                agg[code]["latest_date"] = dt
+    except Exception as exc:
+        logger.warning("HK batch daily buybacks fetch failed: %s", exc)
+
+    logger.info("HK batch 365-day daily buybacks loaded for %d stocks (%s ~ %s)", len(agg), start_str, end_str)
+    return dict(agg)
+
+
 def fetch_hk_deep_detail(
-    session: requests.Session, item: dict[str, Any], macro: dict[str, Any], as_of: datetime
+    session: requests.Session,
+    item: dict[str, Any],
+    macro: dict[str, Any],
+    as_of: datetime,
+    daily_buybacks: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Fetch full 5Y dividends, cashflow/buybacks, balance sheet, tax tier, and 5Y price range for one HK stock."""
+    """Fetch full 5Y dividends, live 365d HKEX buybacks, 4Y+TTM cashflows, balance sheet, tax tier & 5Y prices."""
     code = item["code"]
     secucode = item["secucode"]
     cny_to_hkd = macro["cny_to_hkd"]
@@ -314,7 +381,7 @@ def fetch_hk_deep_detail(
             if np_valid[-1] >= max(np_valid) * 0.95 and (max(np_valid) / max(min(np_valid), 1.0) > 2.2):
                 profit_at_peak = True
 
-    # 3. 5-year Dividend History (RPT_HKF10_INFO_DIVIDEND)
+    # 3. 5-year Dividend History + Exact 365-day Rolling TTM Dividends (RPT_HKF10_INFO_DIVIDEND)
     div_rows = _fetch_hk_dc(session, "RPT_HKF10_INFO_DIVIDEND", f'(SECUCODE="{secucode}")', page_size=40, sort_col="EX_DIVIDEND_DATE")
     ttm_start = (as_of - timedelta(days=365)).strftime("%Y-%m-%d")
     today_str = as_of.strftime("%Y-%m-%d")
@@ -343,12 +410,10 @@ def fetch_hk_deep_detail(
             else:
                 ttm_reg_dps_hkd += hkd_amt
 
-        # Assign to fiscal year from ASSIGN_PERIOD (e.g. "2025末期" -> "2025")
         m_yr = re.search(r"(20\d{2})", period)
         fy = m_yr.group(1) if m_yr else ex_d[:4]
         dps_by_fy[fy] += hkd_amt
 
-    # If parsing missed TTM dividends but EastMoney has DPS_HKD > 0, use EastMoney fallback conservatively
     if ttm_reg_dps_hkd + ttm_spec_dps_hkd == 0 and item.get("em_dps_hkd", 0) > 0:
         ttm_reg_dps_hkd = item["em_dps_hkd"]
 
@@ -367,11 +432,11 @@ def fetch_hk_deep_detail(
     payout_ratio_raw = _safe_float(latest_ann.get("DIVI_RATIO"))
     payout_ratio = round(payout_ratio_raw * 100.0, 1) if (payout_ratio_raw is not None and payout_ratio_raw <= 3.0) else (round(payout_ratio_raw, 1) if payout_ratio_raw else None)
 
-    # 4. Cash Flow Statement (CNY normalized by EastMoney -> convert buyback to HKD for yield!)
-    cf_rows = _fetch_hk_dc(session, "RPT_HKF10_FN_CASHFLOW_PC", f'(SECUCODE="{secucode}")', page_size=260, sort_col="REPORT_DATE")
-    cf_ann_rows = [r for r in cf_rows if str(r.get("DATE_TYPE_CODE")) == "001"]
+    # 4. Cash Flow Statement: fetch annuals (001) separately so we ALWAYS get full 4-year history, plus recent interims for TTM
+    cf_ann_rows = _fetch_hk_dc(session, "RPT_HKF10_FN_CASHFLOW_PC", f'(SECUCODE="{secucode}")(DATE_TYPE_CODE="001")', page_size=260, sort_col="REPORT_DATE")
+    cf_recent_rows = _fetch_hk_dc(session, "RPT_HKF10_FN_CASHFLOW_PC", f'(SECUCODE="{secucode}")', page_size=200, sort_col="REPORT_DATE")
     cf_ann_map = _pivot_hk_statement(cf_ann_rows)
-    cf_all_map = _pivot_hk_statement(cf_rows)
+    cf_all_map = _pivot_hk_statement(cf_recent_rows + cf_ann_rows)
 
     ann_dates = sorted(cf_ann_map.keys(), reverse=True)[:4]
     ocf_3y_list: list[float] = []
@@ -403,7 +468,7 @@ def fetch_hk_deep_detail(
     ocf_ttm = _safe_float(latest_ann.get("NETCASH_OPERATE"))
     capex_ttm = None
     fcf_ttm = None
-    buyback_ttm_cny = 0.0
+    buyback_cf_ttm_cny = 0.0
     issuance_ttm_cny = 0.0
     div_paid_ttm_cny = 0.0
 
@@ -411,36 +476,53 @@ def fetch_hk_deep_detail(
         lat_ann_dt = ann_dates[0]
         ocf_a, cap_a, bb_a, iss_a, div_a = _extract_cf_metrics(cf_ann_map[lat_ann_dt])
         ocf_ttm, capex_ttm = ocf_a, cap_a
-        buyback_ttm_cny, issuance_ttm_cny, div_paid_ttm_cny = bb_a, iss_a, div_a
+        buyback_cf_ttm_cny, issuance_ttm_cny, div_paid_ttm_cny = bb_a, iss_a, div_a
 
-        # Attempt TTM upgrade using latest interim (002) or Q3 (004) if newer than latest annual
-        all_dates = sorted(cf_all_map.keys(), reverse=True)
-        if all_dates and all_dates[0] > lat_ann_dt:
-            d_cur = all_dates[0]
+        # Check ALL interim/Q3 dates newer than latest annual (handles Q3 omitting Capex/Div while H1 discloses them!)
+        newer_dates = [d for d in sorted(cf_all_map.keys(), reverse=True) if d > lat_ann_dt]
+        ocf_updated = False
+        cap_updated = False
+        bb_updated = False
+        iss_updated = False
+        div_updated = False
+        for d_cur in newer_dates:
             d_prev = f"{int(d_cur[:4]) - 1}{d_cur[4:]}"
-            if d_prev in cf_all_map and ocf_a is not None:
-                ocf_c, cap_c, bb_c, iss_c, div_c = _extract_cf_metrics(cf_all_map[d_cur])
-                ocf_p, cap_p, bb_p, iss_p, div_p = _extract_cf_metrics(cf_all_map[d_prev])
-                if ocf_c is not None and ocf_p is not None:
-                    ocf_ttm = ocf_a + ocf_c - ocf_p
-                    if cap_c > 0 and cap_p > 0:
-                        capex_ttm = max(0.0, cap_a + cap_c - cap_p)
-                    # Only apply TTM adjustment when BOTH current & prior interim explicitly disclose the line
-                    if bb_c > 0 and bb_p > 0:
-                        buyback_ttm_cny = max(0.0, bb_a + bb_c - bb_p)
-                    if iss_c > 0 and iss_p > 0:
-                        issuance_ttm_cny = max(0.0, iss_a + iss_c - iss_p)
-                    if div_c > 0 and div_p > 0:
-                        div_paid_ttm_cny = max(0.0, div_a + div_c - div_p)
+            if d_prev not in cf_all_map:
+                continue
+            ocf_c, cap_c, bb_c, iss_c, div_c = _extract_cf_metrics(cf_all_map[d_cur])
+            ocf_p, cap_p, bb_p, iss_p, div_p = _extract_cf_metrics(cf_all_map[d_prev])
+            if not ocf_updated and ocf_a is not None and ocf_c is not None and ocf_p is not None:
+                ocf_ttm = ocf_a + ocf_c - ocf_p
+                ocf_updated = True
+            if not cap_updated and cap_c > 0 and cap_p > 0:
+                capex_ttm = max(0.0, cap_a + cap_c - cap_p)
+                cap_updated = True
+            if not bb_updated and bb_c > 0 and bb_p > 0:
+                buyback_cf_ttm_cny = max(0.0, bb_a + bb_c - bb_p)
+                bb_updated = True
+            if not iss_updated and iss_c > 0 and iss_p > 0:
+                issuance_ttm_cny = max(0.0, iss_a + iss_c - iss_p)
+                iss_updated = True
+            if not div_updated and div_c > 0 and div_p > 0:
+                div_paid_ttm_cny = max(0.0, div_a + div_c - div_p)
+                div_updated = True
 
         if ocf_ttm is not None and capex_ttm is not None:
             fcf_ttm = ocf_ttm - capex_ttm
 
-    # Convert CNY buybacks to HKD to compute Buyback Yield over HKD market cap
+    # Prefer LIVE 365-day HKEX daily repurchase disclosures (RPT_HK_BUYBACK) for exact rolling TTM buybacks!
+    # If daily_buybacks map was loaded cleanly, use it directly (0 if company didn't buy back in past 365 days).
+    if daily_buybacks is not None:
+        db_info = daily_buybacks.get(code)
+        gross_buyback_hkd = db_info["amt_hkd"] if db_info else 0.0
+        buyback_ttm_cny = gross_buyback_hkd / cny_to_hkd if cny_to_hkd > 0 else 0.0
+    else:
+        buyback_ttm_cny = buyback_cf_ttm_cny
+        gross_buyback_hkd = buyback_ttm_cny * cny_to_hkd
+
     # For HK banks/insurers, IFRS "发行股份" commonly includes perpetual AT1 capital securities, not common equity dilution
-    gross_buyback_hkd = buyback_ttm_cny * cny_to_hkd
     effective_issuance_cny = 0.0 if fin_flag else issuance_ttm_cny
-    net_buyback_hkd = max(0.0, (buyback_ttm_cny - effective_issuance_cny)) * cny_to_hkd
+    net_buyback_hkd = max(0.0, gross_buyback_hkd - (effective_issuance_cny * cny_to_hkd))
     gross_buyback_yield = (gross_buyback_hkd / item["market_cap"]) * 100.0 if item["market_cap"] > 0 else 0.0
     net_buyback_yield = (net_buyback_hkd / item["market_cap"]) * 100.0 if item["market_cap"] > 0 else 0.0
     dilution_ratio = ((effective_issuance_cny * cny_to_hkd) / item["market_cap"]) * 100.0 if (effective_issuance_cny > 0 and item["market_cap"] > 0) else 0.0
@@ -621,24 +703,32 @@ def fetch_hk_deep_detail(
 
 
 def collect_hk_dataset(macro: dict[str, Any], as_of: datetime | None = None) -> dict[str, Any]:
-    """Run HK Stock Connect scan -> pre-screen via gtimg yield & market cap -> deep fundamental & buyback collection."""
+    """Run HK Stock Connect scan + 365d live HKEX buybacks -> pre-screen -> deep fundamental collection."""
     as_of = as_of or datetime.now()
     t0 = time.time()
     session = _build_session()
 
     spot = fetch_hk_stock_connect_spot(session)
+    daily_buybacks = fetch_hk_batch_ttm_buybacks(session, macro, as_of)
     spot_list = list(spot.values())
 
-    # Pre-select candidates: top 130 by live gtimg dividend yield UNION top 80 by market cap (captures buyback giants)
+    # Pre-select candidates: top 120 by dividend yield UNION top 45 by live 365d buyback yield UNION top 80 by market cap
+    for x in spot_list:
+        bb_hkd = (daily_buybacks.get(x["code"]) or {}).get("amt_hkd", 0.0)
+        x["_est_bb_y"] = (bb_hkd / x["market_cap"] * 100.0) if x["market_cap"] > 0 else 0.0
+
     by_div = sorted(
         [x for x in spot_list if (x.get("gtimg_div_yield") or 0) <= 25.0],
-        key=lambda x: x.get("gtimg_div_yield") or 0.0,
+        key=lambda x: (x.get("gtimg_div_yield") or 0.0) + x["_est_bb_y"],
         reverse=True,
     )
+    by_bb = sorted([x for x in spot_list if x["_est_bb_y"] >= 0.3], key=lambda x: x["_est_bb_y"], reverse=True)
     by_mcap = sorted(spot_list, key=lambda x: x["market_cap"], reverse=True)
 
     cand_map: dict[str, dict[str, Any]] = {}
     for x in by_div[:130]:
+        cand_map[x["code"]] = x
+    for x in by_bb[:45]:
         cand_map[x["code"]] = x
     for x in by_mcap[:100]:
         cand_map[x["code"]] = x
@@ -650,7 +740,7 @@ def collect_hk_dataset(macro: dict[str, Any], as_of: datetime | None = None) -> 
 
     def _full_one(base: dict[str, Any]) -> dict[str, Any]:
         s1 = _fetch_stage1_indicator(session, base)
-        return fetch_hk_deep_detail(session, s1, macro, as_of)
+        return fetch_hk_deep_detail(session, s1, macro, as_of, daily_buybacks=daily_buybacks)
 
     detailed: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=config.MAX_WORKERS) as pool:

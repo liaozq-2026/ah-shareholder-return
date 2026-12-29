@@ -138,18 +138,28 @@ def _pack_stock(s: dict[str, Any]) -> list[Any]:
         round(s.get("ttm_total_dps", 0), 3),                # 49
         s.get("buyback_note", "") if not is_hk else s.get("reg_place", ""),  # 50
         s.get("fcf_3y_avg_b"),                              # 51
+        s.get("capex_ttm_b"),                               # 52
     ]
 
 
 def build_compact_payload(dataset: dict[str, Any]) -> dict[str, Any]:
     """Build compact payload containing full deep-analyzed A/H pools for large-cap filtering & deep search."""
+    from datetime import datetime, timedelta
     a_sorted = sorted(dataset["a_pool"], key=lambda x: (x["score"], x["shareholder_return_regular"]), reverse=True)
     hk_sorted = sorted(dataset["hk_pool"], key=lambda x: (x["score_hk"], x["shareholder_return_hk"]), reverse=True)
+
+    run_dt_str = str(dataset.get("run_date") or "")[:10]
+    try:
+        dt_end = datetime.strptime(run_dt_str, "%Y-%m-%d")
+        ttm_window = f"{(dt_end - timedelta(days=365)).strftime('%Y-%m-%d')} ~ {run_dt_str}"
+    except ValueError:
+        ttm_window = f"近365天 ~ {run_dt_str}"
 
     div_years = [x["year"] for x in (dataset["a_pool"][0].get("div_5y") or [])] if dataset["a_pool"] else ["2021", "2022", "2023", "2024", "2025"]
     macro = {k: v for k, v in dataset["macro"].items() if k not in ("cn_history", "us_history")}
     return {
-        "run_date": dataset.get("run_date"),
+        "run_date": run_dt_str,
+        "ttm_window": ttm_window,
         "generated_at_hk": dataset.get("generated_at_hk"),
         "div_years": div_years,
         "macro": macro,
@@ -193,7 +203,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <span class="text-xs px-2 py-0.5 rounded-full pill-good font-medium">每周末自动更新</span>
           </div>
           <p class="text-xs text-[var(--muted-foreground)] mt-1">
-            TTM 股息率 + 真注销/净回购率 · 金融/非金融分轨百分制打分 · 港股通 & 香港账户双税率对照 · 更新于 <span id="hdr-updated" class="font-mono"></span>
+            滚动 TTM 窗口：<span id="hdr-ttm-win" class="font-mono text-[var(--foreground)] font-medium"></span>（近365天实时除息分红 + 真注销/港交所日度回购）· 更新于 <span id="hdr-updated" class="font-mono"></span>
           </p>
         </div>
         <button id="btn-export" class="text-xs px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium cursor-pointer self-start md:self-auto">
@@ -301,7 +311,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           quadrant: r[43], ceiling_note: r[44],
           fcf_hist: (r[45] || []).map(h => ({ year: h[0], ocf: h[1], fcf: h[2], capex: h[3] })),
           fm: r[46] ? { ct1: r[46][0], npl: r[46][1], prov: r[46][2] } : {},
-          wow_new: !!r[47], report_date: r[48], ttm_dps: r[49], extra_note: r[50] || '', fcf_3y_b: r[51] ?? null,
+          wow_new: !!r[47], report_date: r[48], ttm_dps: r[49], extra_note: r[50] || '', fcf_3y_b: r[51] ?? null, capex_b: r[52] ?? null,
         };
       });
     }
@@ -318,9 +328,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const chLabel = () => (HK_CHANNELS.find(c => c.id === state.hkChannel) || HK_CHANNELS[0]).label;
     const TABS = [
       { id: 'a_qualified', label: 'A股 · 达标严选 Top 50', desc: () => `满足 TTM 股东回报 > 2×10Y中债 (${RAW.macro.cn_10y_double.toFixed(2)}%)，按「${PRESETS[state.preset].label}」得分取前 50` },
-      { id: 'a_yield', label: 'A股 · 纯股东回报 Top 50', desc: () => '全市场按 TTM 股东回报率（股息 + 真注销回购）排前 50，附百分制体检与红灯排雷' },
-      { id: 'hk_score', label: '港股通 · 综合打分 Top 50', desc: () => `港股通池按「${chLabel()}」与「${PRESETS[state.preset].label}」得分取前 50` },
-      { id: 'hk_yield', label: '港股通 · 纯股东回报 Top 50', desc: () => `港股通按「${chLabel()}」总股东回报率排前 50，列出 OCF/FCF/负债与 5 年分红` },
+      { id: 'a_yield', label: 'A股 · 纯股东回报 Top 50', desc: () => '全市场按 TTM 股东回报率（近365天股息 + 真注销回购）排前 50，附百分制体检与红灯排雷' },
+      { id: 'hk_score', label: '港股通 · 综合打分 Top 50', desc: () => `港股通池按「${chLabel()}」与「${PRESETS[state.preset].label}」得分取前 50（含港交所近365天日度回购）` },
+      { id: 'hk_yield', label: '港股通 · 纯股东回报 Top 50', desc: () => `港股通按「${chLabel()}」近365天 TTM 总股东回报率排前 50，列出 OCF/FCF/负债与 5 年+TTM 分红` },
       { id: 'radar', label: '周度变动雷达 & 方法论', desc: () => '周度进出榜归因、四象限分布、双轨评分与港股红利税规则透明说明' },
     ];
 
@@ -347,18 +357,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return { subs, score, grade: gradeOf(score), totalR, regR, divY, bbY: s.buyback_yield || 0 };
     }
 
-    function spark5Y(d5) {
+    function spark5Y(d5, ttmDps) {
       if (!d5 || !d5.length) return '-';
-      const max = Math.max(...d5.map(x => x.dps || 0), 0.001);
-      return `<svg width="56" height="24" viewBox="0 0 56 24" class="inline-block align-middle">${d5.map((d, i) => {
-        const h = Math.max(2, Math.round(((d.dps || 0) / max) * 22));
-        return `<rect x="${i * 11 + 1}" y="${24 - h}" width="8" height="${h}" rx="1.5" fill="${d.dps > 0 ? 'var(--chart-1)' : 'var(--border)'}"><title>${d.year}: ${d.dps}</title></rect>`;
+      const series = [...d5.map(x => ({ y: x.year, v: x.dps || 0, ttm: false })), { y: 'TTM(近12月)', v: ttmDps || 0, ttm: true }];
+      const max = Math.max(...series.map(x => x.v), 0.001);
+      return `<svg width="66" height="24" viewBox="0 0 66 24" class="inline-block align-middle">${series.map((d, i) => {
+        const h = Math.max(2, Math.round((d.v / max) * 22));
+        const fill = d.v <= 0 ? 'var(--border)' : (d.ttm ? 'var(--chart-2)' : 'var(--chart-1)');
+        return `<rect x="${i * 11 + 1}" y="${24 - h}" width="8" height="${h}" rx="1.5" fill="${fill}"><title>${d.y}: ${d.v}</title></rect>`;
       }).join('')}</svg>`;
     }
 
     function renderMacro() {
       const m = RAW.macro, st = RAW.stats;
       document.getElementById('hdr-updated').textContent = RAW.generated_at_hk || RAW.run_date;
+      document.getElementById('hdr-ttm-win').textContent = RAW.ttm_window || `近365天 ~ ${RAW.run_date}`;
       const cards = [
         ['A股动态锚点 (2×10Y中债)', `${m.cn_10y_double.toFixed(2)}%`, `10Y中债 ${m.cn_10y_yield.toFixed(2)}% (${m.cn_10y_date})`, 'text-[var(--primary)]'],
         ['港股中/美混合定价锚', `${m.hk_blended_anchor.toFixed(2)}%`, `10Y美债 ${m.us_10y_yield.toFixed(2)}% · CNY/HKD ${m.cny_to_hkd.toFixed(3)}`, 'text-[var(--chart-2)]'],
@@ -436,9 +449,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('table-head').innerHTML = `<tr>
         <th class="py-2.5 px-3 font-semibold w-12 text-center">#</th>
         <th class="py-2.5 px-3 font-semibold">公司 / 行业 / 标签</th>
-        ${sth('score', '综合评分')}${sth('return', isHK ? '股东回报(当前)' : 'TTM 股东回报')}
-        ${isHK ? '<th class="py-2.5 px-3 font-semibold whitespace-nowrap">双账户 (港账 / 港股通)</th>' : sth('buyback', '股息 + 真注销回购')}
-        ${sth('fcf', '经营现金流 / FCF')}${sth('debt', '负债健康度')}${sth('cagr', '过去5年分红')}${sth('roic', '经营天花板与象限')}
+        ${sth('score', '综合评分')}${sth('return', isHK ? 'TTM股东回报(当前)' : 'TTM 股东回报')}
+        ${isHK ? '<th class="py-2.5 px-3 font-semibold whitespace-nowrap">双账户 (港账 / 港股通)</th>' : sth('buyback', 'TTM股息 + 注销回购')}
+        ${sth('fcf', '经营现金流 / FCF')}${sth('debt', '负债健康度')}${sth('cagr', '5年+TTM分红')}${sth('roic', '经营天花板与象限')}
       </tr>`;
       document.querySelectorAll('#table-head th[data-sort]').forEach(th => th.onclick = () => {
         const k = th.dataset.sort;
@@ -460,14 +473,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         const cfHtml = s.is_financial
           ? `<div class="tabular-nums font-medium">ROE ${fmtN(s.roe, 1, '%')}</div><div class="text-[var(--muted-foreground)] tabular-nums">${s.fm.ct1 ? `核心一级 ${s.fm.ct1.toFixed(1)}%` : `经营现金 ${s.ocf_b !== null ? s.ocf_b.toFixed(0) + '亿' : '-'}`}</div>`
-          : `<div class="tabular-nums font-medium ${s.fcf_cov >= 1.2 ? 'text-[var(--success)]' : (s.fcf_cov !== null && s.fcf_cov < 0.8 ? 'text-[var(--error)]' : '')}">FCF覆盖 ${s.fcf_cov !== null ? s.fcf_cov.toFixed(2) + 'x' : '-'}</div><div class="text-[var(--muted-foreground)] tabular-nums">OCF ${fmtN(s.ocf_b, 1, '亿')} · 3Y均FCF ${fmtN(s.fcf_3y_b ?? s.fcf_b, 1, '亿')}</div>`;
+          : `<div class="tabular-nums font-medium ${s.fcf_cov >= 1.2 ? 'text-[var(--success)]' : (s.fcf_cov !== null && s.fcf_cov < 0.8 ? 'text-[var(--error)]' : '')}">FCF覆盖 ${s.fcf_cov !== null ? s.fcf_cov.toFixed(2) + 'x' : '-'}</div><div class="text-[var(--muted-foreground)] tabular-nums">TTM OCF ${fmtN(s.ocf_b, 1, '亿')} · 均FCF ${fmtN(s.fcf_3y_b ?? s.fcf_b, 1, '亿')}</div>`;
 
         const debtHtml = s.is_financial
           ? `<div class="tabular-nums">${s.fm.npl ? `不良率 ${s.fm.npl.toFixed(2)}%` : `负债率 ${fmtN(s.debt_asset, 1, '%')}`}</div><div class="text-[var(--muted-foreground)] tabular-nums">${s.fm.prov ? `拨备 ${s.fm.prov.toFixed(0)}%` : `PB ${fmtN(s.pb, 2, 'x')}`}</div>`
           : `<div class="tabular-nums font-medium ${s.idebt !== null && s.idebt <= 15 ? 'text-[var(--success)]' : (s.idebt > 35 ? 'text-[var(--error)]' : '')}">有息 ${fmtN(s.idebt, 1, '%')}</div><div class="text-[var(--muted-foreground)] tabular-nums">总负债 ${fmtN(s.debt_asset, 1, '%')} · ${s.net_debt_eq !== null ? (s.net_debt_eq < 0 ? '净现金' : '净债' + s.net_debt_eq.toFixed(0) + '%') : '-'}</div>`;
 
         const col5 = isHK
-          ? `<div class="tabular-nums"><span class="font-semibold">港账 ${s.sr_primary.toFixed(2)}%</span> / <span class="text-[var(--primary)]">通 ${s.sr_sc.toFixed(2)}%</span></div><div class="text-[var(--muted-foreground)] tabular-nums">息 ${m.divY.toFixed(2)}% + 回购 <span class="${m.bbY >= 1 ? 'text-[var(--success)] font-medium' : ''}">${m.bbY.toFixed(2)}%</span></div>`
+          ? `<div class="tabular-nums"><span class="font-semibold">港账 ${s.sr_primary.toFixed(2)}%</span> / <span class="text-[var(--primary)]">通 ${s.sr_sc.toFixed(2)}%</span></div><div class="text-[var(--muted-foreground)] tabular-nums">息 ${m.divY.toFixed(2)}% + 日度回购 <span class="${m.bbY >= 1 ? 'text-[var(--success)] font-medium' : ''}">${m.bbY.toFixed(2)}%</span></div>`
           : `<div class="tabular-nums">息 <b>${s.div_yield.toFixed(2)}%</b> + 注销 <span class="${s.buyback_yield > 0 ? 'text-[var(--success)] font-semibold' : 'text-[var(--muted-foreground)]'}">${s.buyback_yield.toFixed(2)}%</span></div><div class="text-[var(--muted-foreground)] tabular-nums">${s.special_div > 0 ? `含特别息 ${s.special_div.toFixed(2)}%` : (s.other_bb > 0 ? `激励回购 ${s.other_bb.toFixed(2)}%` : `PE ${fmtN(s.pe_ttm, 1, 'x')} · ${fmtCap(s.mcap_yi)}`)}</div>`;
 
         const effV = s.is_financial ? s.roe : (s.roic ?? s.roe), effL = s.is_financial ? 'ROE' : (s.roic !== null ? 'ROIC' : 'ROE');
@@ -481,7 +494,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <td class="py-2.5 px-3 whitespace-nowrap">${col5}</td>
           <td class="py-2.5 px-3 whitespace-nowrap">${cfHtml}</td>
           <td class="py-2.5 px-3 whitespace-nowrap">${debtHtml}</td>
-          <td class="py-2.5 px-3 whitespace-nowrap"><div class="flex items-center gap-2">${spark5Y(s.div_5y)}<div><div class="tabular-nums font-medium">${s.div_yrs}/5年 ${s.div_cuts === 0 && s.div_yrs >= 4 ? '<span class="text-[var(--success)]">零降息</span>' : ''}</div><div class="text-[var(--muted-foreground)]">CAGR ${fmtS(s.dps_cagr)}</div></div></div></td>
+          <td class="py-2.5 px-3 whitespace-nowrap"><div class="flex items-center gap-2">${spark5Y(s.div_5y, s.ttm_dps)}<div><div class="tabular-nums font-medium">${s.div_yrs}/5年 ${s.div_cuts === 0 && s.div_yrs >= 4 ? '<span class="text-[var(--success)]">零降息</span>' : ''}</div><div class="text-[var(--muted-foreground)]">TTM ${s.ttm_dps.toFixed(2)} · CAGR ${fmtS(s.dps_cagr)}</div></div></div></td>
           <td class="py-2.5 px-3"><div class="flex items-center gap-1.5"><span class="px-1.5 py-0.5 rounded font-medium whitespace-nowrap ${qCls}">${s.quadrant}</span><span class="tabular-nums text-[var(--muted-foreground)] whitespace-nowrap">${effL} ${fmtN(effV, 1, '%')}</span></div><div class="text-[var(--muted-foreground)] truncate max-w-[205px] mt-0.5" title="${s.ceiling_note}">5Y营收 ${fmtS(s.rev_cagr)} · ${s.ceiling_note}</div></td>
         </tr>`;
       }).join('');
@@ -494,49 +507,53 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const m = calcMetrics(s), isHK = mkt === 'HK', w = PRESETS[state.preset].weights;
       document.getElementById('detail-header').innerHTML = `
         <div class="flex flex-wrap items-center gap-2"><span class="px-2 py-0.5 rounded font-bold text-sm grade-${m.grade}">${m.grade} 级 · ${m.score.toFixed(1)} 分</span><h2 class="text-base sm:text-lg font-bold">${s.name} <span class="font-mono text-[var(--muted-foreground)] text-sm">${isHK ? s.code + '.HK' : s.code}</span></h2></div>
-        <div class="text-xs text-[var(--muted-foreground)] mt-1 flex flex-wrap gap-2"><span>${s.industry}</span>·<span>现价 ${s.price.toFixed(2)} ${isHK ? 'HKD' : 'RMB'}</span>·<span>市值 ${fmtCap(s.mcap_yi, isHK ? '亿港元' : '亿元')}</span>·<span>财报 ${s.report_date || '-'}</span></div>`;
+        <div class="text-xs text-[var(--muted-foreground)] mt-1 flex flex-wrap gap-2"><span>${s.industry}</span>·<span>现价 ${s.price.toFixed(2)} ${isHK ? 'HKD' : 'RMB'}</span>·<span>市值 ${fmtCap(s.mcap_yi, isHK ? '亿港元' : '亿元')}</span>·<span>最新财报 ${s.report_date || '-'}</span></div>`;
 
       const retBox = isHK
         ? `<div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 space-y-2">
-            <div class="flex justify-between text-xs"><span class="font-semibold">港股双通道税务对照（${s.tax_label}）</span><span class="text-[var(--muted-foreground)]">注册地：${s.extra_note || '-'}</span></div>
+            <div class="flex justify-between text-xs"><span class="font-semibold">港股 TTM 双通道回报（${RAW.ttm_window} · ${s.tax_label}）</span><span class="text-[var(--muted-foreground)]">注册地：${s.extra_note || '-'}</span></div>
             <div class="grid grid-cols-3 gap-2 text-center">
-              <div class="p-2 rounded border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">税前口径</div><div class="text-base font-bold tabular-nums">${s.sr_pretax.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">息${s.div_yield.toFixed(2)}%+回购${s.buyback_yield.toFixed(2)}%</div></div>
+              <div class="p-2 rounded border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">税前 TTM</div><div class="text-base font-bold tabular-nums">${s.sr_pretax.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">息${s.div_yield.toFixed(2)}%+回购${s.buyback_yield.toFixed(2)}%</div></div>
               <div class="p-2 rounded border border-[var(--primary)] bg-[var(--card)]"><div class="text-xs text-[var(--primary)] font-medium">香港账户(税${s.hk_tax}%)</div><div class="text-base font-bold tabular-nums text-[var(--primary)]">${s.sr_primary.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">息${s.div_hk.toFixed(2)}%+0税回购${s.buyback_yield.toFixed(2)}%</div></div>
               <div class="p-2 rounded border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">港股通(税${s.sc_tax}%)</div><div class="text-base font-bold tabular-nums">${s.sr_sc.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">息${s.div_sc.toFixed(2)}%+0税回购${s.buyback_yield.toFixed(2)}%</div></div>
             </div>
-            <div class="text-xs text-[var(--muted-foreground)]">港股通相对香港账户税耗：<b>${(s.sr_primary - s.sr_sc).toFixed(2)} 个百分点</b> · 5年回报分位(不复权)：<b>${fmtN(s.hist_pct, 0, '%')}</b></div>
+            <div class="text-xs text-[var(--muted-foreground)]">数据基于近365天实时除息 + 港交所日度回购披露 · 港股通税耗：<b>${(s.sr_primary - s.sr_sc).toFixed(2)} 个百分点</b> · 5年分位：<b>${fmtN(s.hist_pct, 0, '%')}</b></div>
           </div>`
         : `<div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 space-y-2">
-            <div class="text-xs font-semibold">A股 TTM 股东回报拆解（2×10Y中债 = ${RAW.macro.cn_10y_double.toFixed(2)}% · 5年分位 ${fmtN(s.hist_pct, 0, '%')}）</div>
+            <div class="text-xs font-semibold">A股 TTM 股东回报拆解（${RAW.ttm_window} · 2×10Y中债 = ${RAW.macro.cn_10y_double.toFixed(2)}% · 5年分位 ${fmtN(s.hist_pct, 0, '%')}）</div>
             <div class="grid grid-cols-3 gap-2 text-center">
               <div class="p-2 rounded border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">TTM 总回报</div><div class="text-base font-bold tabular-nums text-[var(--primary)]">${s.sr_primary.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">常态化 ${s.sr_regular.toFixed(2)}%</div></div>
-              <div class="p-2 rounded border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">TTM 股息率</div><div class="text-base font-bold tabular-nums">${s.div_yield.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">每股 ${s.ttm_dps.toFixed(3)} 元</div></div>
+              <div class="p-2 rounded border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">TTM 股息率</div><div class="text-base font-bold tabular-nums">${s.div_yield.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">近12月每股 ${s.ttm_dps.toFixed(3)} 元</div></div>
               <div class="p-2 rounded border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">真注销回购</div><div class="text-base font-bold tabular-nums text-[var(--success)]">${s.buyback_yield.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">另激励回购 ${s.other_bb.toFixed(2)}%</div></div>
             </div>
             ${s.extra_note ? `<div class="text-xs text-[var(--muted-foreground)]">近1年回购明细：${s.extra_note}</div>` : ''}
           </div>`;
 
       const dims = [['return_quality', '股东回报与含金量'], ['cashflow', s.is_financial ? '盈利与资本充足(金融)' : '现金流与FCF覆盖'], ['balance_sheet', s.is_financial ? '资产质量与杠杆(金融)' : '资产负债表健康度'], ['dividend_history', '过去5年分红基因'], ['growth_ceiling', '未来经营天花板与效率']];
-      const maxD = Math.max(...s.div_5y.map(x => x.dps), 0.01);
-      const divSvg = `<svg viewBox="0 0 320 116" class="w-full h-28">${s.div_5y.map((d, i) => {
-        const h = Math.max(2, Math.round((d.dps / maxD) * 72)), x = 18 + i * 60;
-        return `<rect x="${x}" y="${90 - h}" width="32" height="${h}" rx="4" fill="var(--chart-1)" opacity="${d.dps > 0 ? 0.9 : 0.2}"/><text x="${x + 16}" y="${86 - h}" text-anchor="middle" font-size="11" fill="var(--foreground)">${d.dps > 0 ? d.dps.toFixed(2) : '0'}</text><text x="${x + 16}" y="108" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">${d.year}</text>`;
+      const divSeries = [...s.div_5y.map(x => ({ label: x.year, dps: x.dps, isTtm: false })), { label: 'TTM(26)', dps: s.ttm_dps, isTtm: true }];
+      const maxD = Math.max(...divSeries.map(x => x.dps), 0.01);
+      const divSvg = `<svg viewBox="0 0 360 118" class="w-full h-28">${divSeries.map((d, i) => {
+        const h = Math.max(2, Math.round((d.dps / maxD) * 72)), x = 14 + i * 58;
+        const fill = d.isTtm ? 'var(--chart-2)' : 'var(--chart-1)';
+        return `<rect x="${x}" y="${90 - h}" width="34" height="${h}" rx="4" fill="${fill}" opacity="${d.dps > 0 ? 0.92 : 0.2}"/><text x="${x + 17}" y="${85 - h}" text-anchor="middle" font-size="11" font-weight="${d.isTtm ? '700' : '400'}" fill="${d.isTtm ? 'var(--success)' : 'var(--foreground)'}">${d.dps > 0 ? d.dps.toFixed(2) : '0'}</text><text x="${x + 17}" y="109" text-anchor="middle" font-size="11" font-weight="${d.isTtm ? '700' : '400'}" fill="${d.isTtm ? 'var(--success)' : 'var(--muted-foreground)'}">${d.label}</text>`;
       }).join('')}</svg>`;
 
       let cfBox = '';
-      if (!s.is_financial && s.fcf_hist.length) {
-        const maxV = Math.max(...s.fcf_hist.flatMap(h => [Math.abs(h.ocf), Math.abs(h.fcf), Math.abs(h.capex)]), 1);
-        const step = Math.floor(300 / s.fcf_hist.length);
+      if (!s.is_financial && (s.fcf_hist.length || s.ocf_b !== null)) {
+        const cfSeries = [...s.fcf_hist.map(h => ({ ...h, isTtm: false }))];
+        if (s.ocf_b !== null) cfSeries.push({ year: 'TTM(最新)', ocf: s.ocf_b, fcf: s.fcf_b ?? 0, capex: s.capex_b ?? 0, isTtm: true });
+        const maxV = Math.max(...cfSeries.flatMap(h => [Math.abs(h.ocf), Math.abs(h.fcf), Math.abs(h.capex)]), 1);
+        const step = Math.floor(340 / Math.max(1, cfSeries.length));
         cfBox = `<div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3">
-          <div class="flex justify-between mb-2 text-xs"><span class="font-semibold">近年现金流（亿元${isHK ? '·RMB' : ''}）</span><span class="text-[var(--muted-foreground)]"><i class="inline-block w-2 h-2 mr-1" style="background:var(--chart-1)"></i>OCF <i class="inline-block w-2 h-2 mx-1" style="background:var(--chart-2)"></i>FCF <i class="inline-block w-2 h-2 mx-1" style="background:var(--chart-3)"></i>Capex</span></div>
-          <svg viewBox="0 0 320 114" class="w-full h-28">${s.fcf_hist.map((h, i) => {
-            const bx = 16 + i * step, h1 = Math.max(2, Math.round(Math.max(0, h.ocf) / maxV * 70)), h2 = Math.max(2, Math.round(Math.max(0, h.fcf) / maxV * 70)), h3 = Math.max(2, Math.round(Math.max(0, h.capex) / maxV * 70));
-            return `<rect x="${bx}" y="${88 - h1}" width="14" height="${h1}" rx="2" fill="var(--chart-1)"><title>${h.year} OCF: ${h.ocf}亿</title></rect><rect x="${bx + 16}" y="${88 - h2}" width="14" height="${h2}" rx="2" fill="${h.fcf < 0 ? 'var(--error)' : 'var(--chart-2)'}"><title>${h.year} FCF: ${h.fcf}亿</title></rect><rect x="${bx + 32}" y="${88 - h3}" width="14" height="${h3}" rx="2" fill="var(--chart-3)"><title>${h.year} Capex: ${h.capex}亿</title></rect><text x="${bx + 23}" y="106" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">${h.year}</text>`;
+          <div class="flex flex-wrap justify-between gap-1 mb-2 text-xs"><span class="font-semibold">近年及最新 TTM 现金流（截至 ${s.report_date || '最新'}，亿元${isHK ? '·RMB' : ''}）</span><span class="text-[var(--muted-foreground)]"><i class="inline-block w-2 h-2 mr-1" style="background:var(--chart-1)"></i>OCF <i class="inline-block w-2 h-2 mx-1" style="background:var(--chart-2)"></i>FCF <i class="inline-block w-2 h-2 mx-1" style="background:var(--chart-3)"></i>Capex</span></div>
+          <svg viewBox="0 0 360 116" class="w-full h-28">${cfSeries.map((h, i) => {
+            const bx = 12 + i * step, h1 = Math.max(2, Math.round(Math.max(0, h.ocf) / maxV * 70)), h2 = Math.max(2, Math.round(Math.max(0, h.fcf) / maxV * 70)), h3 = Math.max(2, Math.round(Math.max(0, h.capex) / maxV * 70));
+            return `${h.isTtm ? `<rect x="${bx - 3}" y="6" width="52" height="106" rx="4" fill="var(--primary)" opacity="0.07"/>` : ''}<rect x="${bx}" y="${88 - h1}" width="13" height="${h1}" rx="2" fill="var(--chart-1)"><title>${h.year} OCF: ${h.ocf}亿</title></rect><rect x="${bx + 15}" y="${88 - h2}" width="13" height="${h2}" rx="2" fill="${h.fcf < 0 ? 'var(--error)' : 'var(--chart-2)'}"><title>${h.year} FCF: ${h.fcf}亿</title></rect><rect x="${bx + 30}" y="${88 - h3}" width="13" height="${h3}" rx="2" fill="var(--chart-3)"><title>${h.year} Capex: ${h.capex}亿</title></rect><text x="${bx + 21}" y="106" text-anchor="middle" font-size="11" font-weight="${h.isTtm ? '700' : '400'}" fill="${h.isTtm ? 'var(--primary)' : 'var(--muted-foreground)'}">${h.year}</text>`;
           }).join('')}</svg>
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-[var(--border)] text-xs text-center tabular-nums"><div>平滑FCF覆盖：<b>${fmtN(s.fcf_cov, 2, 'x')}</b></div><div>3年均值FCF：<b>${fmtN(s.fcf_3y_b, 1, '亿')}</b></div><div>3年净现比：<b>${fmtN(s.ocf_np, 2, 'x')}</b></div><div>现金/短债：<b>${s.cash_sd !== null ? (s.cash_sd >= 9 ? '>9x' : s.cash_sd.toFixed(2) + 'x') : '-'}</b></div></div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-[var(--border)] text-xs text-center tabular-nums"><div>平滑FCF覆盖：<b>${fmtN(s.fcf_cov, 2, 'x')}</b></div><div>TTM / 3Y均FCF：<b>${fmtN(s.fcf_b, 1, '')} / ${fmtN(s.fcf_3y_b, 1, '亿')}</b></div><div>3年净现比：<b>${fmtN(s.ocf_np, 2, 'x')}</b></div><div>现金/短债：<b>${s.cash_sd !== null ? (s.cash_sd >= 9 ? '>9x' : s.cash_sd.toFixed(2) + 'x') : '-'}</b></div></div>
         </div>`;
       } else {
-        cfBox = `<div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3"><div class="text-xs font-semibold mb-2">金融分轨指标</div><div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-center"><div class="p-2 rounded bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">3Y ROE</div><b>${fmtN(s.roe, 1, '%')}</b></div><div class="p-2 rounded bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">核心一级资本</div><b>${fmtN(s.fm.ct1, 2, '%')}</b></div><div class="p-2 rounded bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">不良贷款率</div><b>${fmtN(s.fm.npl, 2, '%')}</b></div><div class="p-2 rounded bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">拨备覆盖率</div><b>${fmtN(s.fm.prov, 0, '%')}</b></div></div></div>`;
+        cfBox = `<div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3"><div class="text-xs font-semibold mb-2">金融分轨指标（截至 ${s.report_date || '最新'}）</div><div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-center"><div class="p-2 rounded bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">3Y ROE</div><b>${fmtN(s.roe, 1, '%')}</b></div><div class="p-2 rounded bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">核心一级资本</div><b>${fmtN(s.fm.ct1, 2, '%')}</b></div><div class="p-2 rounded bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">不良贷款率</div><b>${fmtN(s.fm.npl, 2, '%')}</b></div><div class="p-2 rounded bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">拨备覆盖率</div><b>${fmtN(s.fm.prov, 0, '%')}</b></div></div></div>`;
       }
 
       const flBox = s.flags.length
@@ -548,7 +565,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="flex justify-between text-xs"><span class="font-semibold">五维评分拆解（${PRESETS[state.preset].label}）</span><span class="px-2 py-0.5 rounded pill-info">${s.quadrant}</span></div>
           ${dims.map(([k, l]) => `<div class="space-y-1"><div class="flex justify-between text-xs"><span>${l} <span class="text-[var(--muted-foreground)]">(${w[k]}%)</span></span><span class="font-mono font-semibold">${m.subs[k].toFixed(1)}</span></div><div class="w-full h-2 rounded-full bg-[var(--border)] overflow-hidden"><div class="h-full rounded-full" style="width:${m.subs[k]}%;background:${m.subs[k] >= 80 ? 'var(--success)' : m.subs[k] >= 60 ? 'var(--primary)' : 'var(--warning)'}"></div></div></div>`).join('')}
         </div>
-        <div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 space-y-1"><div class="flex justify-between text-xs"><span class="font-semibold">过去 5 年每股分红（${isHK ? 'HKD' : 'RMB'}）</span><span class="text-[var(--muted-foreground)]">连续 ${s.div_yrs}/5 年 · CAGR ${fmtS(s.dps_cagr)}</span></div>${divSvg}</div>
+        <div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 space-y-1"><div class="flex justify-between text-xs"><span class="font-semibold">过去 5 年及最新 TTM 每股分红（${isHK ? 'HKD' : 'RMB'}）</span><span class="text-[var(--muted-foreground)]">连续 ${s.div_yrs}/5 年 · CAGR ${fmtS(s.dps_cagr)}</span></div>${divSvg}</div>
         ${cfBox}
         <div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 space-y-1 text-xs"><div class="font-semibold">未来经营天花板评估</div><div>${s.ceiling_note}</div><div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[var(--muted-foreground)]"><div>5Y营收 ${fmtS(s.rev_cagr)}</div><div>5Y净利 ${fmtS(s.np_cagr)}</div><div>最新营收 ${fmtS(s.rev_yoy)}</div><div>最新净利 ${fmtS(s.np_yoy)}</div></div></div>`;
 

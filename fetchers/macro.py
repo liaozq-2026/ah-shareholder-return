@@ -72,10 +72,11 @@ def fetch_bond_yields() -> dict[str, Any]:
 
 
 def fetch_fx_rates() -> dict[str, float]:
-    """Fetch live CNY->HKD and USD->HKD exchange rates via Yahoo Finance with safe fallbacks."""
+    """Fetch live CNY->HKD, USD->HKD, and GBP->HKD exchange rates via Yahoo Finance with safe fallbacks."""
     cny_hkd = config.DEFAULT_CNY_TO_HKD
     usd_hkd = config.DEFAULT_USD_TO_HKD
-    for ticker, key in (("CNYHKD=X", "cny"), ("USDHKD=X", "usd")):
+    gbp_hkd = 9.95
+    for ticker, key in (("CNYHKD=X", "cny"), ("USDHKD=X", "usd"), ("GBPHKD=X", "gbp")):
         try:
             hist = yf.Ticker(ticker).history(period="5d")
             if hist is not None and not hist.empty:
@@ -83,13 +84,16 @@ def fetch_fx_rates() -> dict[str, float]:
                 if val > 0:
                     if key == "cny":
                         cny_hkd = val
-                    else:
+                    elif key == "usd":
                         usd_hkd = val
+                    else:
+                        gbp_hkd = val
         except Exception as exc:
             logger.warning("FX fetch failed for %s: %s", ticker, exc)
     return {
         "cny_to_hkd": round(cny_hkd, 4),
         "usd_to_hkd": round(usd_hkd, 4),
+        "gbp_to_hkd": round(gbp_hkd, 4),
     }
 
 
