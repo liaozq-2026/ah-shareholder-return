@@ -301,12 +301,13 @@ def _fetch_datacenter(session: requests.Session, report_name: str, filt: str, pa
 
 
 def _fetch_monthly_prices(session: requests.Session, code: str, limit: int = 60) -> list[float]:
+    """Fetch unadjusted (不复权) monthly close prices so cash dividends don't artificially inflate past yields."""
     sym = f"sh{code}" if code.startswith("6") else (f"sz{code}" if code.startswith(("0", "3")) else f"bj{code}")
-    url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={sym},month,,,{limit},qfq"
+    url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={sym},month,,,{limit},"
     try:
         r = session.get(url, timeout=8)
         d = (r.json().get("data") or {}).get(sym) or {}
-        klines = d.get("qfqmonth") or d.get("month") or []
+        klines = d.get("month") or d.get("qfqmonth") or []
         return [float(row[2]) for row in klines if len(row) >= 3]
     except Exception:
         return []
@@ -519,12 +520,15 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
     div_events.sort(key=lambda x: x["ex_date"])
     cum_split = 1.0
     dps_by_fy: dict[str, float] = defaultdict(float)
+    raw_dps_by_fy: dict[str, float] = defaultdict(float)
     for ev in reversed(div_events):
         dps_by_fy[ev["fiscal_year"]] += ev["dps"] / cum_split
+        raw_dps_by_fy[ev["fiscal_year"]] += ev["dps"]
         if ev["split_ratio"] > 0:
             cum_split *= (1.0 + ev["split_ratio"])
 
     div_5y = [{"year": y, "dps": round(dps_by_fy.get(y, 0.0), 4)} for y in target_years]
+    raw_dps_vals = [round(raw_dps_by_fy.get(y, 0.0), 4) for y in target_years]
     div_years_paid = sum(1 for item in div_5y if item["dps"] > 0)
     dps_vals = [item["dps"] for item in div_5y]
     div_cuts = sum(1 for i in range(1, len(dps_vals)) if dps_vals[i - 1] > 0 and dps_vals[i] < dps_vals[i - 1] * 0.95)
@@ -536,31 +540,38 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
     latest_fy_dps = dps_by_fy.get(target_years[-1], 0.0)
     payout_ratio = round((latest_fy_dps / latest_eps) * 100.0, 1) if (latest_eps and latest_eps > 0 and latest_fy_dps > 0) else None
 
-    # 5. Historical 5-year yield percentile using 5Y monthly prices
+    # 5. Historical 5-year yield percentile using unadjusted 5Y monthly prices vs raw historical DPS
     monthly_prices = _fetch_monthly_prices(session, code, limit=60)
     hist_yield_percentile = None
-    if monthly_prices and base["ttm_total_dps"] > 0:
-        # Approximate historical yield distribution by comparing current price against 5Y price band adjusted by DPS growth
-        # More accurately: use avg DPS of each year over the 60 months
+    if monthly_prices and (base["ttm_total_dps"] > 0 or base["buyback_yield_ttm"] > 0):
         avg_dps_by_idx = []
         n_p = len(monthly_prices)
         for idx, p in enumerate(monthly_prices):
             if p <= 0:
                 continue
             yr_idx = min(4, int(idx / max(1, n_p / 5)))
-            yr_dps = dps_vals[yr_idx] if dps_vals[yr_idx] > 0 else base["ttm_total_dps"]
+            yr_dps = raw_dps_vals[yr_idx] if raw_dps_vals[yr_idx] > 0 else base["ttm_total_dps"]
             avg_dps_by_idx.append(yr_dps / p * 100.0)
         if len(avg_dps_by_idx) >= 12:
-            cur_y = base["div_yield_ttm"]
+            cur_y = base["shareholder_return_regular"]
             below = sum(1 for y in avg_dps_by_idx if y <= cur_y)
             hist_yield_percentile = round(below / len(avg_dps_by_idx) * 100.0, 1)
 
-    # 6. Return coverage multiples (FCF / (Total Cash Div + True Cancel Buyback))
+    # 6. Return coverage multiples: smooth 50% TTM FCF + 50% 3Y Avg FCF to avoid single-quarter WC noise
     est_cash_div_rmb = base["market_cap"] * (base["div_yield_ttm"] / 100.0)
     total_shareholder_cash_rmb = est_cash_div_rmb + base["cancel_buyback_rmb"]
+    fcf_3y_avg = (sum(fcf_3y_list[-3:]) / len(fcf_3y_list[-3:])) if fcf_3y_list else None
+    fcf_blended = None
+    if fcf_ttm is not None and fcf_3y_avg is not None:
+        fcf_blended = 0.5 * fcf_ttm + 0.5 * fcf_3y_avg
+    elif fcf_ttm is not None:
+        fcf_blended = fcf_ttm
+    elif fcf_3y_avg is not None:
+        fcf_blended = fcf_3y_avg
+
     fcf_coverage = None
-    if not fin_flag and fcf_ttm is not None and total_shareholder_cash_rmb > 0:
-        fcf_coverage = round(fcf_ttm / total_shareholder_cash_rmb, 2)
+    if not fin_flag and fcf_blended is not None and total_shareholder_cash_rmb > 0:
+        fcf_coverage = round(min(20.0, max(-20.0, fcf_blended / total_shareholder_cash_rmb)), 2)
 
     # 3-year OCF / Net Profit ratio (净现比)
     ocf_to_np_3y = None
@@ -596,6 +607,7 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
         "goodwill_ratio": goodwill_ratio,
         "ocf_ttm_b": round(ocf_ttm / 1e8, 2) if ocf_ttm is not None else None,   # 亿元
         "fcf_ttm_b": round(fcf_ttm / 1e8, 2) if fcf_ttm is not None else None,   # 亿元
+        "fcf_3y_avg_b": round(fcf_3y_avg / 1e8, 2) if fcf_3y_avg is not None else None,
         "capex_ttm_b": round(capex_ttm / 1e8, 2) if capex_ttm is not None else None,
         "fcf_coverage": fcf_coverage,
         "ocf_to_np_3y": ocf_to_np_3y,

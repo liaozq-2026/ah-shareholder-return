@@ -72,7 +72,11 @@ def _score_cashflow(stock: dict[str, Any]) -> float:
         pos_yrs = stock.get("fcf_positive_years", 0)
         cons_pts = _interp(float(pos_yrs), [(0, 10), (1, 38), (2, 72), (3, 100)], default=50.0)
 
-        return round(_clamp(0.50 * cov_pts + 0.30 * conv_pts + 0.20 * cons_pts), 1)
+        # Modest cushion for net-cash companies returning surplus cash via accelerated buybacks/dividends
+        nd_eq = stock.get("net_debt_to_equity")
+        net_cash_bonus = 6.0 if (nd_eq is not None and nd_eq <= -10.0 and cov is not None and cov >= 0.70) else 0.0
+
+        return round(_clamp(0.50 * cov_pts + 0.30 * conv_pts + 0.20 * cons_pts + net_cash_bonus), 1)
 
     # Financial track (Banks, Insurance, Brokers)
     roe = stock.get("roe_3y_avg") or stock.get("roe_latest")
@@ -364,28 +368,9 @@ def score_and_rank_datasets(
         reverse=True,
     )[: config.A_SHARE_TOP_N]
 
-    # Union of A-share Top 50 sets across all strategy presets so frontend switching stays 100% exact
-    a_pool_map: dict[str, dict[str, Any]] = {}
-    for lst in (a_qualified_top50, a_yield_top50):
-        for s in lst:
-            a_pool_map[s["code"]] = s
-    for pkey in config.WEIGHT_PRESETS:
-        for s in sorted(a_qualified, key=lambda x: (x["scores"][pkey], x["shareholder_return_regular"]), reverse=True)[:60]:
-            a_pool_map[s["code"]] = s
-
-    # HK List: Union across both channels (HK Account & Stock Connect), both modes (Score & Yield), and all 3 presets
-    hk_pool_map: dict[str, dict[str, Any]] = {}
-    for pkey in config.WEIGHT_PRESETS:
-        for s in sorted(hk_scored, key=lambda x: (x["scores_hk"][pkey], x["shareholder_return_hk"]), reverse=True)[:60]:
-            hk_pool_map[s["code"]] = s
-        for s in sorted(hk_scored, key=lambda x: (x["scores_sc"][pkey], x["shareholder_return_sc"]), reverse=True)[:60]:
-            hk_pool_map[s["code"]] = s
-    for key_fn in (
-        lambda x: (x["shareholder_return_hk"], x["score_hk"]),
-        lambda x: (x["shareholder_return_sc"], x["score_sc"]),
-    ):
-        for s in sorted(hk_scored, key=key_fn, reverse=True)[:60]:
-            hk_pool_map[s["code"]] = s
+    # Store full deep-analyzed pools so frontend market-cap filters (>=300亿/1000亿) and full-pool search never miss blue chips
+    a_pool_map: dict[str, dict[str, Any]] = {s["code"]: s for s in a_scored}
+    hk_pool_map: dict[str, dict[str, Any]] = {s["code"]: s for s in hk_scored}
 
     hk_score_top50_hk = sorted(hk_scored, key=lambda x: (x["score_hk"], x["shareholder_return_hk"]), reverse=True)[: config.HK_TOP_N]
     hk_score_top50_sc = sorted(hk_scored, key=lambda x: (x["score_sc"], x["shareholder_return_sc"]), reverse=True)[: config.HK_TOP_N]

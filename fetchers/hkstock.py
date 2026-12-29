@@ -61,12 +61,13 @@ def _fetch_hk_dc(session: requests.Session, report_name: str, filt: str, page_si
 
 
 def _fetch_hk_monthly_prices(session: requests.Session, code: str, limit: int = 60) -> list[float]:
+    """Fetch unadjusted (不复权) monthly close prices so cash dividends don't distort historical yields."""
     sym = f"hk{code.zfill(5)}"
-    url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={sym},month,,,{limit},qfq"
+    url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={sym},month,,,{limit},"
     try:
         r = session.get(url, timeout=8)
         d = (r.json().get("data") or {}).get(sym) or {}
-        klines = d.get("qfqmonth") or d.get("month") or []
+        klines = d.get("month") or d.get("qfqmonth") or []
         return [float(row[2]) for row in klines if len(row) >= 3]
     except Exception:
         return []
@@ -504,13 +505,22 @@ def fetch_hk_deep_detail(
                 goodwill_ratio = round(goodwill / tot_eq * 100.0, 2)
             cash_to_short_debt = round(cash / short_debt, 2) if short_debt > 0 else 9.99
 
-    # 6. Return coverage & OCF/NP (all in CNY -> currency cancels out cleanly!)
+    # 6. Return coverage & OCF/NP (all in CNY -> currency cancels out cleanly; 50% TTM + 50% 3Y avg FCF)
     implied_div_cny = (item["market_cap"] / cny_to_hkd) * (gross_div_yield / 100.0)
     est_div_cny = max(div_paid_ttm_cny, implied_div_cny)
     tot_return_cash_cny = est_div_cny + buyback_ttm_cny
+    fcf_3y_avg = (sum(fcf_3y_list[-3:]) / len(fcf_3y_list[-3:])) if fcf_3y_list else None
+    fcf_blended = None
+    if fcf_ttm is not None and fcf_3y_avg is not None:
+        fcf_blended = 0.5 * fcf_ttm + 0.5 * fcf_3y_avg
+    elif fcf_ttm is not None:
+        fcf_blended = fcf_ttm
+    elif fcf_3y_avg is not None:
+        fcf_blended = fcf_3y_avg
+
     fcf_coverage = None
-    if not fin_flag and fcf_ttm is not None and tot_return_cash_cny > 0:
-        fcf_coverage = round(min(20.0, max(-20.0, fcf_ttm / tot_return_cash_cny)), 2)
+    if not fin_flag and fcf_blended is not None and tot_return_cash_cny > 0:
+        fcf_coverage = round(min(20.0, max(-20.0, fcf_blended / tot_return_cash_cny)), 2)
 
     np_3y_list = [v for v in np_series[-3:] if v is not None]
     ocf_to_np_3y = None
@@ -522,10 +532,10 @@ def fetch_hk_deep_detail(
 
     fcf_positive_years = sum(1 for f in fcf_3y_list[-3:] if f > 0)
 
-    # 7. Historical 5-year yield percentile
+    # 7. Historical 5-year yield percentile (unadjusted prices vs annual DPS; includes net buyback in current yield)
     monthly_prices = _fetch_hk_monthly_prices(session, code, limit=60)
     hist_yield_percentile = None
-    if monthly_prices and ttm_total_dps_hkd > 0:
+    if monthly_prices and (ttm_total_dps_hkd > 0 or net_buyback_yield > 0):
         yields_hist = []
         n_p = len(monthly_prices)
         for idx, p in enumerate(monthly_prices):
@@ -535,7 +545,7 @@ def fetch_hk_deep_detail(
             yr_dps = dps_vals[yr_idx] if dps_vals[yr_idx] > 0 else ttm_total_dps_hkd
             yields_hist.append(yr_dps / p * 100.0)
         if len(yields_hist) >= 12:
-            below = sum(1 for y in yields_hist if y <= gross_div_yield)
+            below = sum(1 for y in yields_hist if y <= pretax_sr_regular)
             hist_yield_percentile = round(below / len(yields_hist) * 100.0, 1)
 
     return {
@@ -589,6 +599,7 @@ def fetch_hk_deep_detail(
         "goodwill_ratio": goodwill_ratio,
         "ocf_ttm_b": round(ocf_ttm / 1e8, 2) if ocf_ttm is not None else None,     # 亿元(RMB口径)
         "fcf_ttm_b": round(fcf_ttm / 1e8, 2) if fcf_ttm is not None else None,
+        "fcf_3y_avg_b": round(fcf_3y_avg / 1e8, 2) if fcf_3y_avg is not None else None,
         "capex_ttm_b": round(capex_ttm / 1e8, 2) if capex_ttm is not None else None,
         "fcf_coverage": fcf_coverage,
         "ocf_to_np_3y": ocf_to_np_3y,
