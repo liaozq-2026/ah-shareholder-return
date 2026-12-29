@@ -276,7 +276,7 @@ def fetch_hk_batch_ttm_buybacks(
     def _fetch_page(page_num: int) -> tuple[int, list[dict[str, Any]]]:
         r = session.get(url, params={
             "reportName": "RPT_HK_BUYBACK",
-            "columns": "SECURITY_CODE,TRADE_DATE,REPO_AMT,REPO_NUM_PCG,CURRENCY",
+            "columns": "SECURITY_CODE,TRADE_DATE,REPO_AMT,REPO_NUM,REPO_NUM_PCG,CURRENCY",
             "pageSize": "500",
             "pageNumber": str(page_num),
             "filter": f"(TRADE_DATE>='{start_str}')(TRADE_DATE<='{end_str}')",
@@ -287,7 +287,17 @@ def fetch_hk_batch_ttm_buybacks(
         res = r.json().get("result") or {}
         return int(res.get("pages") or 1), (res.get("data") or [])
 
-    agg: dict[str, dict[str, Any]] = defaultdict(lambda: {"amt_hkd": 0.0, "days": 0, "latest_date": "", "share_pct": 0.0})
+    agg: dict[str, dict[str, Any]] = defaultdict(lambda: {
+        "amt_hkd": 0.0,
+        "repo_num": 0.0,
+        "days": 0,
+        "first_date": "",
+        "latest_date": "",
+        "first_implied_shares": 0.0,
+        "last_implied_shares": 0.0,
+        "share_pct": 0.0,
+        "currencies": set(),
+    })
     try:
         total_pages, rows1 = _fetch_page(1)
         all_rows = list(rows1)
@@ -303,16 +313,33 @@ def fetch_hk_batch_ttm_buybacks(
         for row in all_rows:
             code = str(row.get("SECURITY_CODE") or "").strip().zfill(5)
             amt = _safe_float(row.get("REPO_AMT"), 0.0) or 0.0
-            if not code or amt <= 0:
+            repo_num = _safe_float(row.get("REPO_NUM"), 0.0) or 0.0
+            repo_pcg = _safe_float(row.get("REPO_NUM_PCG"), 0.0) or 0.0
+            if not code or (amt <= 0 and repo_num <= 0):
                 continue
             cur = str(row.get("CURRENCY") or "HKD").upper().strip()
             fx = fx_map.get(cur, 1.0)
             dt = str(row.get("TRADE_DATE") or "")[:10]
-            agg[code]["amt_hkd"] += amt * fx
-            agg[code]["days"] += 1
-            agg[code]["share_pct"] += _safe_float(row.get("REPO_NUM_PCG"), 0.0) or 0.0
-            if dt > agg[code]["latest_date"]:
-                agg[code]["latest_date"] = dt
+            rec = agg[code]
+            rec["amt_hkd"] += amt * fx
+            rec["repo_num"] += repo_num
+            rec["days"] += 1
+            rec["share_pct"] += repo_pcg
+            rec["currencies"].add(cur)
+            implied_sh = (repo_num / (repo_pcg / 100.0)) if (repo_num > 0 and repo_pcg > 0) else 0.0
+            if dt:
+                if not rec["first_date"] or dt < rec["first_date"]:
+                    rec["first_date"] = dt
+                    if implied_sh > 0:
+                        rec["first_implied_shares"] = implied_sh
+                elif dt == rec["first_date"] and rec["first_implied_shares"] <= 0 and implied_sh > 0:
+                    rec["first_implied_shares"] = implied_sh
+                if not rec["latest_date"] or dt > rec["latest_date"]:
+                    rec["latest_date"] = dt
+                    if implied_sh > 0:
+                        rec["last_implied_shares"] = implied_sh
+                elif dt == rec["latest_date"] and rec["last_implied_shares"] <= 0 and implied_sh > 0:
+                    rec["last_implied_shares"] = implied_sh
     except Exception as exc:
         logger.warning("HK batch daily buybacks fetch failed: %s", exc)
 
@@ -515,10 +542,11 @@ def fetch_hk_deep_detail(
         if ocf_ttm is not None and capex_ttm is not None:
             fcf_ttm = ocf_ttm - capex_ttm
 
-    # Prefer LIVE 365-day HKEX daily repurchase disclosures (RPT_HK_BUYBACK) for exact rolling TTM buybacks!
-    # If daily_buybacks map was loaded cleanly, use it directly (0 if company didn't buy back in past 365 days).
+    # Prefer LIVE 365-day HKEX daily repurchase disclosures (RPT_HK_BUYBACK) for exact rolling TTM buybacks.
+    # Compute TRUE NET SHARE REDUCTION (真实净缩股率) whenever HKEX share-count history is verifiable,
+    # which automatically deducts zero-cash employee RSU/option dilution AND removes high-price-buyback / low-mcap distortion.
+    db_info = daily_buybacks.get(code) if daily_buybacks is not None else None
     if daily_buybacks is not None:
-        db_info = daily_buybacks.get(code)
         gross_buyback_hkd = db_info["amt_hkd"] if db_info else 0.0
         buyback_ttm_cny = gross_buyback_hkd / cny_to_hkd if cny_to_hkd > 0 else 0.0
     else:
@@ -529,8 +557,53 @@ def fetch_hk_deep_detail(
     effective_issuance_cny = 0.0 if fin_flag else issuance_ttm_cny
     net_buyback_hkd = max(0.0, gross_buyback_hkd - (effective_issuance_cny * cny_to_hkd))
     gross_buyback_yield = (gross_buyback_hkd / item["market_cap"]) * 100.0 if item["market_cap"] > 0 else 0.0
-    net_buyback_yield = (net_buyback_hkd / item["market_cap"]) * 100.0 if item["market_cap"] > 0 else 0.0
+    cash_net_buyback_yield = (net_buyback_hkd / item["market_cap"]) * 100.0 if item["market_cap"] > 0 else 0.0
     dilution_ratio = ((effective_issuance_cny * cny_to_hkd) / item["market_cap"]) * 100.0 if (effective_issuance_cny > 0 and item["market_cap"] > 0) else 0.0
+
+    net_buyback_yield = cash_net_buyback_yield
+    buyback_note = ""
+    if db_info and db_info["amt_hkd"] > 0:
+        sh_now = item.get("total_shares") or (item["market_cap"] / item["price"] if item["price"] > 0 else 0.0)
+        hk_sh_now = item.get("hk_shares") or sh_now
+        repo_num = db_info.get("repo_num", 0.0)
+        gross_share_yield = (repo_num / sh_now * 100.0) if (repo_num > 0 and sh_now > 0) else cash_net_buyback_yield
+        first_dt_str = db_info.get("first_date") or ""
+        last_dt_str = db_info.get("latest_date") or ""
+        sh_start = db_info.get("first_implied_shares", 0.0)
+        sh_end = db_info.get("last_implied_shares", 0.0)
+        currs = db_info.get("currencies") or set()
+        amt_yi = gross_buyback_hkd / 1e8
+
+        age_first = 0
+        if first_dt_str:
+            try:
+                age_first = (as_of - datetime.strptime(first_dt_str, "%Y-%m-%d")).days
+            except ValueError:
+                age_first = 0
+
+        is_single_class = sh_now > 0 and hk_sh_now > 0 and abs(sh_now - hk_sh_now) / sh_now < 0.01
+        is_wvr_hk = (not is_single_class) and ("-W" in item["name"] or "-SW" in item["name"]) and ("CNY" not in currs) and hk_sh_now > 0 and sh_now > 0
+
+        used_net_sh = False
+        if is_single_class and sh_start > 0 and sh_end > 0 and abs(sh_end - sh_now) / sh_now < 0.04 and age_first >= 60:
+            net_sh_red = max(0.0, (sh_start - sh_now) / sh_start * 100.0)
+            if net_sh_red <= gross_share_yield * 1.15 + 0.25:
+                net_buyback_yield = min(net_sh_red, gross_share_yield)
+                used_net_sh = True
+        elif is_wvr_hk and sh_start > 0 and sh_end > 0 and abs(sh_end - hk_sh_now) / hk_sh_now < 0.05 and age_first >= 60 and db_info.get("days", 0) >= 5:
+            net_sh_red = max(0.0, (sh_start - hk_sh_now) / sh_now * 100.0)
+            if net_sh_red <= gross_share_yield * 1.15 + 0.25:
+                net_buyback_yield = min(net_sh_red, gross_share_yield)
+                used_net_sh = True
+
+        if not used_net_sh:
+            # A+H dual-listed or very recent (<60d) buybacks pending cancellation: cap by gross_share_yield to remove price/A-H mismatch
+            net_buyback_yield = min(cash_net_buyback_yield, gross_share_yield)
+
+        if used_net_sh:
+            buyback_note = f"近1年回购{amt_yi:.1f}亿港元(毛缩股{gross_share_yield:.2f}%)，扣RSU/增发后真实净缩股{net_buyback_yield:.2f}% · 末次回购{last_dt_str}"
+        else:
+            buyback_note = f"近1年回购{amt_yi:.1f}亿港元(毛缩股{gross_share_yield:.2f}%)，计入净回购{net_buyback_yield:.2f}% · 末次回购{last_dt_str}"
 
     # Dual-channel after-tax Shareholder Returns (Buybacks are 0% tax in BOTH channels!)
     # Stock Connect (港股通)
@@ -656,6 +729,7 @@ def fetch_hk_deep_detail(
         "net_buyback_hkd": round(net_buyback_hkd, 2),
         "gross_buyback_yield_ttm": round(gross_buyback_yield, 2),
         "buyback_yield_ttm": round(net_buyback_yield, 2),
+        "buyback_note": buyback_note,
         # Pre-tax & dual-channel after-tax yields
         "shareholder_return_pretax": round(pretax_sr_total, 2),
         "shareholder_return_pretax_regular": round(pretax_sr_regular, 2),

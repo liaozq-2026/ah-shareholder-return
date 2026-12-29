@@ -141,6 +141,7 @@ def _pack_stock(s: dict[str, Any]) -> list[Any]:
         s.get("capex_ttm_b"),                               # 52
         s.get("div_years_paid_10y", s.get("div_years_paid", 0)),  # 53
         s.get("dps_cagr_10y"),                              # 54
+        s.get("buyback_note", "") if is_hk else "",         # 55 hk buyback audit note
     ]
 
 
@@ -315,7 +316,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           fcf_hist: (r[45] || []).map(h => ({ year: h[0], ocf: h[1], fcf: h[2], capex: h[3] })),
           fm: r[46] ? { ct1: r[46][0], npl: r[46][1], prov: r[46][2] } : {},
           wow_new: !!r[47], report_date: r[48], ttm_dps: r[49], extra_note: r[50] || '', fcf_3y_b: r[51] ?? null, capex_b: r[52] ?? null,
-          div_yrs_10: r[53] ?? r[30], dps_cagr_10: r[54] ?? null,
+          div_yrs_10: r[53] ?? r[30], dps_cagr_10: r[54] ?? null, hk_bb_note: r[55] || '',
         };
       });
     }
@@ -522,7 +523,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <div class="p-2 rounded border border-[var(--primary)] bg-[var(--card)]"><div class="text-xs text-[var(--primary)] font-medium">香港账户(税${s.hk_tax}%)</div><div class="text-base font-bold tabular-nums text-[var(--primary)]">${s.sr_primary.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">息${s.div_hk.toFixed(2)}%+0税回购${s.buyback_yield.toFixed(2)}%</div></div>
               <div class="p-2 rounded border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">港股通(税${s.sc_tax}%)</div><div class="text-base font-bold tabular-nums">${s.sr_sc.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)]">息${s.div_sc.toFixed(2)}%+0税回购${s.buyback_yield.toFixed(2)}%</div></div>
             </div>
-            <div class="text-xs text-[var(--muted-foreground)]">数据基于近365天实时除息 + 港交所日度回购披露 · 港股通税耗：<b>${(s.sr_primary - s.sr_sc).toFixed(2)} 个百分点</b> · 5年分位：<b>${fmtN(s.hist_pct, 0, '%')}</b></div>
+            <div class="text-xs text-[var(--muted-foreground)]">数据基于近365天实时除息 + 港交所日度回购真实净缩股（扣RSU/期权增发）· 港股通税耗：<b>${(s.sr_primary - s.sr_sc).toFixed(2)} 个百分点</b> · 5年分位：<b>${fmtN(s.hist_pct, 0, '%')}</b></div>
+            ${s.hk_bb_note ? `<div class="text-xs text-[var(--foreground)]">近1年回购核验：${s.hk_bb_note}</div>` : ''}
           </div>`
         : `<div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 space-y-2">
             <div class="text-xs font-semibold">A股 TTM 股东回报拆解（${RAW.ttm_window} · 2×10Y中债 = ${RAW.macro.cn_10y_double.toFixed(2)}% · 5年分位 ${fmtN(s.hist_pct, 0, '%')}）</div>
@@ -597,7 +599,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="text-sm font-semibold">核心方法论与口径说明</div>
           <div class="grid md:grid-cols-3 gap-4 text-[var(--muted-foreground)]">
             <div><div class="font-semibold text-[var(--primary)] mb-1">1. A股股东回报与历史分位</div>总回报 = TTM 股息率 + TTM 真注销回购率（自动剔除股权激励/员工持股回购）。5 年历史回报分位采用<b>不复权价格</b>对比历史派息，避免高息蓝筹被除息前复权压低分位。</div>
-            <div><div class="font-semibold text-[var(--primary)] mb-1">2. 港股双渠道税率与日度回购</div><b>香港账户</b>：H股/红筹居民企业扣 10%，本地/境外非红筹 0%。<br/><b>港股通个人</b>：H股/本地扣 20%，红筹居民企业扣 28%。<br/><b>港交所近365天日度净回购在两通道均 0% 税</b>。</div>
+            <div><div class="font-semibold text-[var(--primary)] mb-1">2. 港股双渠道税率与真实净缩股回购</div><b>香港账户</b>：H股/红筹居民企业扣 10%，本地/境外非红筹 0%。<br/><b>港股通个人</b>：H股/本地扣 20%，红筹居民企业扣 28%。<br/><b>净回购率按联交所近365天真实净股本缩减率核算</b>（自动扣除零对价员工RSU/期权增发稀释与高价回购错配，两通道均 0% 税）。</div>
             <div><div class="font-semibold text-[var(--primary)] mb-1">3. 10年分红基因与“5年未降派息”</div>图表展示过去 <b>10 个财年（2016–2025）+ 最新 TTM</b> 复权每股分红；<b>“5年未降派息”</b>指近 5 个财年每股分红从未较上一年减少超过 5%（留 5% 汇率/尾差容差），代表派息稳定或逐年提升。</div>
           </div>
         </div>`;

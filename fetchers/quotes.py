@@ -133,6 +133,8 @@ def fetch_hk_quotes_gtimg(codes: list[str]) -> dict[str, dict[str, Any]]:
                 "pe_ttm": _f(parts[57]) or _f(parts[39]),
                 "pb": _f(parts[58]) if len(parts) > 58 else None,
                 "gtimg_div_yield": _f(parts[47]),
+                "total_shares": _f(parts[69]) if len(parts) > 69 else None,
+                "hk_shares": _f(parts[70]) if len(parts) > 70 else None,
             })
         return out
 
