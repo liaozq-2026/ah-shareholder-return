@@ -15,6 +15,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 import config
+from fetchers.ownership import fetch_ashare_ownership_batch
 from fetchers.quotes import fetch_ashare_quotes_gtimg
 
 logger = logging.getLogger(__name__)
@@ -715,13 +716,23 @@ def collect_ashare_dataset(macro: dict[str, Any], as_of: datetime | None = None)
         len(enriched), threshold, len(qualified_all), len(candidates),
     )
 
+    # Batch-fetch enterprise ownership type (央企/地方国企/民企/外资/公众) & top real shareholder
+    ownership_map = fetch_ashare_ownership_batch(session, [c["secucode"] for c in candidates])
+
     # Concurrent deep fetch
     detailed: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=config.MAX_WORKERS) as pool:
         futs = {pool.submit(fetch_ashare_deep_detail, session, c, as_of): c["code"] for c in candidates}
         for fut in as_completed(futs):
             try:
-                detailed.append(fut.result())
+                rec = fut.result()
+                own = ownership_map.get(rec["secucode"]) or {}
+                rec["ownership_type"] = own.get("ownership_type") or "其他"
+                rec["actual_controller"] = own.get("actual_controller") or ""
+                rec["top_holder_name"] = own.get("top_holder_name") or ""
+                rec["top_holder_pct"] = own.get("top_holder_pct")
+                rec["holder_report_date"] = own.get("holder_report_date") or ""
+                detailed.append(rec)
             except Exception as exc:
                 logger.warning("A-share deep fetch failed for %s: %s", futs[fut], exc)
 

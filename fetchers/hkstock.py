@@ -15,6 +15,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 import config
+from fetchers.ownership import classify_ownership, fetch_hk_a_crossref_batch, pick_hk_top_holder
 from fetchers.quotes import fetch_hk_quotes_gtimg
 
 logger = logging.getLogger(__name__)
@@ -40,7 +41,14 @@ def _safe_float(val: Any, default: float | None = None) -> float | None:
         return default
 
 
-def _fetch_hk_dc(session: requests.Session, report_name: str, filt: str, page_size: int = 80, sort_col: str = "REPORT_DATE") -> list[dict[str, Any]]:
+def _fetch_hk_dc(
+    session: requests.Session,
+    report_name: str,
+    filt: str,
+    page_size: int = 80,
+    sort_col: str = "REPORT_DATE",
+    sort_types: str = "-1",
+) -> list[dict[str, Any]]:
     url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
     params = {
         "reportName": report_name,
@@ -49,7 +57,7 @@ def _fetch_hk_dc(session: requests.Session, report_name: str, filt: str, page_si
         "pageNumber": "1",
         "filter": filt,
         "sortColumns": sort_col,
-        "sortTypes": "-1",
+        "sortTypes": sort_types,
     }
     try:
         r = session.get(url, params=params, timeout=config.REQUEST_TIMEOUT)
@@ -365,14 +373,26 @@ def fetch_hk_deep_detail(
     latest_any = main_rows[0] if main_rows else {}
     latest_ann = annuals[0] if annuals else latest_any
 
-    # 1. Org profile (for tax classification + clean industry)
+    # 1. Org profile (for tax classification, clean industry & ORG_CODE for A+H controller cross-ref)
     prof_rows = _fetch_hk_dc(session, "RPT_HKF10_INFO_ORGPROFILE", f'(SECUCODE="{secucode}")', page_size=1, sort_col="LISTING_DATE")
     prof = prof_rows[0] if prof_rows else {}
+    org_code = str(prof.get("ORG_CODE") or "").strip()
     reg_place = str(prof.get("REG_PLACE") or "")
     org_name = str(prof.get("ORG_NAME") or item["name"])
     belong_ind = str(prof.get("BELONG_INDUSTRY") or item["industry"]).strip()
     if belong_ind:
         item["industry"] = belong_ind
+
+    # 1b. Major shareholder disclosure (RPT_HKF10_EQUITYCHG_HOLDER)
+    holder_rows = _fetch_hk_dc(
+        session,
+        "RPT_HKF10_EQUITYCHG_HOLDER",
+        f'(SECUCODE="{secucode}")',
+        page_size=35,
+        sort_col="REPORT_DATE,TOTAL_SHARES_RATIO",
+        sort_types="-1,-1",
+    )
+    top_holder_name, top_holder_pct, holder_report_date, tied_holders = pick_hk_top_holder(holder_rows)
 
     fin_flag = _is_financial(item["industry"], item.get("org_type", ""))
     tax_tier = _classify_hk_tax_tier(code, reg_place, org_name)
@@ -711,8 +731,13 @@ def fetch_hk_deep_detail(
 
     return {
         **item,
+        "org_code": org_code,
         "org_name": org_name,
         "reg_place": reg_place,
+        "top_holder_name": top_holder_name,
+        "top_holder_pct": top_holder_pct,
+        "holder_report_date": holder_report_date,
+        "_tied_holders": tied_holders,
         "tax_tier": tax_tier,
         "tax_label": tax_label,
         "sc_tax_rate": round(sc_tax_rate * 100.0, 1),
@@ -836,7 +861,28 @@ def collect_hk_dataset(macro: dict[str, Any], as_of: datetime | None = None) -> 
             except Exception as exc:
                 logger.warning("HK deep fetch failed for %s: %s", futs[fut], exc)
 
-    logger.info("HK deep collection finished: %d stocks in %.1fs", len(detailed), time.time() - t0)
+    # Batch cross-reference A+H ORG_CODE for official actual controllers, then classify HK ownership
+    a_xref = fetch_hk_a_crossref_batch(session, [x.get("org_code", "") for x in detailed])
+    for rec in detailed:
+        tied = rec.pop("_tied_holders", [])
+        xr = a_xref.get(rec.get("org_code", "")) or {}
+        own_type, ctrl_label = classify_ownership(
+            market="HK",
+            code=rec["code"],
+            actual_controller=xr.get("actual_holder"),
+            controlling_holder=xr.get("controlling_holder"),
+            top_holder_name=rec.get("top_holder_name"),
+            top_holder_pct=rec.get("top_holder_pct"),
+            reg_place=rec.get("reg_place"),
+            tied_holders=tied,
+        )
+        rec["ownership_type"] = own_type
+        rec["actual_controller"] = ctrl_label
+
+    logger.info(
+        "HK deep collection finished: %d stocks in %.1fs (holder pct coverage: %d)",
+        len(detailed), time.time() - t0, sum(1 for x in detailed if x.get("top_holder_pct") is not None),
+    )
     return {
         "universe_count": len(spot_list),
         "deep_analyzed_count": len(detailed),
