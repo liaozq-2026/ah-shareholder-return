@@ -154,6 +154,16 @@ def _pack_stock(s: dict[str, Any]) -> list[Any]:
         s.get("top_holder_name", ""),                       # 59 #1 real entity shareholder
         s.get("top_holder_pct"),                            # 60 #1 shareholder pct (%)
         s.get("holder_report_date", ""),                    # 61 shareholder report date
+        s.get("company_profile", ""),                       # 62 concise company profile
+        s.get("gross_margin"),                              # 63 gross margin (%)
+        s.get("net_margin"),                                # 64 net margin (%)
+        s.get("latest_q_label", ""),                        # 65 latest quarter/period label
+        s.get("latest_q_rev_yoy"),                          # 66 latest quarter/period rev YoY (%)
+        s.get("latest_q_np_yoy"),                           # 67 latest quarter/period net profit YoY (%)
+        s.get("ttm_rev_yoy"),                               # 68 rolling TTM rev YoY (%)
+        s.get("ttm_np_yoy"),                                # 69 rolling TTM net profit YoY (%)
+        [[x["name"], x["pct"], x.get("gm")] for x in (s.get("rev_breakdown") or [])],  # 70 main revenue breakdown
+        s.get("rev_breakdown_period", ""),                  # 71 revenue breakdown period
     ]
 
 
@@ -275,7 +285,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       <div class="flex flex-wrap items-center gap-2 pt-3 border-t border-[var(--border)]">
         <div class="relative">
-          <input id="search-input" type="text" placeholder="搜索代码 / 名称 / 行业 / 股东..." class="ctl-h text-xs pl-3 pr-7 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] w-52 sm:w-60 focus:outline-none focus:border-[var(--primary)]" />
+          <input id="search-input" type="text" placeholder="搜索代码 / 名称 / 业务 / 股东..." class="ctl-h text-xs pl-3 pr-7 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] w-52 sm:w-60 focus:outline-none focus:border-[var(--primary)]" />
           <button id="btn-clear-search" class="hidden absolute right-2 top-1/2 -translate-y-1/2 text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer px-1" title="清除搜索">✕</button>
         </div>
         <select id="filter-ownership" class="ctl-h text-xs px-2.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">
@@ -324,7 +334,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <main id="table-panel" class="bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
       <div id="tab-subtitle" class="px-4 py-2.5 border-b border-[var(--border)] text-xs text-[var(--muted-foreground)] flex flex-wrap items-center justify-between gap-2 bg-[var(--background)]"></div>
       <div class="tbl-wrap">
-        <table class="w-full text-left border-collapse min-w-[1280px]">
+        <table class="w-full text-left border-collapse min-w-[1380px]">
           <thead id="table-head" class="tbl-head text-xs text-[var(--muted-foreground)]"></thead>
           <tbody id="table-body" class="text-xs"></tbody>
         </table>
@@ -380,6 +390,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           top_holder: r[59] || '',
           top_holder_pct: r[60] ?? null,
           holder_date: r[61] || '',
+          profile: r[62] || '',
+          gm: r[63] ?? null,
+          nm: r[64] ?? null,
+          q_label: r[65] || '',
+          q_rev_yoy: r[66] ?? null,
+          q_np_yoy: r[67] ?? null,
+          ttm_rev_yoy: r[68] ?? null,
+          ttm_np_yoy: r[69] ?? null,
+          rev_segs: (r[70] || []).map(x => ({ name: x[0], pct: x[1], gm: x[2] ?? null })),
+          rev_segs_period: r[71] || '',
         };
       });
     }
@@ -388,6 +408,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const HK_POOL = unpack(RAW.hk, 'HK');
     const state = { tab: 'a_qualified', preset: 'balanced', hkChannel: 'hk', search: '', ownership: 'ALL', mcap: 0, grade: 'ALL', quadrant: 'ALL', sector: 'ALL', cleanOnly: false, sortBy: 'default', sortAsc: false };
 
+    const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const HK_CHANNELS = [
       { id: 'hk', label: '香港账户', note: 'H股/红筹 10% · 本地 0% · 回购 0%' },
       { id: 'sc', label: '港股通个人', note: 'H股/本地 20% · 红筹 28% · 回购 0%' },
@@ -399,7 +420,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!t) return '<span class="px-1.5 py-0.5 rounded own-public">-</span>';
       const cls = t === '央企' ? 'own-central' : t === '地方国企' ? 'own-local' : t === '民企' ? 'own-private' : t === '外资' ? 'own-foreign' : 'own-public';
       const lbl = (!full && t === '公众/无实控') ? '公众' : t;
-      return `<span class="px-1.5 py-0.5 rounded font-medium whitespace-nowrap ${cls}" title="${t}">${lbl}</span>`;
+      return `<span class="px-1.5 py-0.5 rounded font-medium whitespace-nowrap ${cls}" title="${esc(t)}">${esc(lbl)}</span>`;
     };
     const TABS = [
       { id: 'a_qualified', label: 'A股 · 达标严选 Top 50', desc: () => `满足 TTM 股东回报 > 2×10Y中债 (${RAW.macro.cn_10y_double.toFixed(2)}%)，按「${PRESETS[state.preset].label}」得分取前 50` },
@@ -513,7 +534,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         x.s.industry.toLowerCase().includes(q) ||
         x.s.own_type.toLowerCase().includes(q) ||
         x.s.controller.toLowerCase().includes(q) ||
-        x.s.top_holder.toLowerCase().includes(q)
+        x.s.top_holder.toLowerCase().includes(q) ||
+        x.s.profile.toLowerCase().includes(q) ||
+        x.s.rev_segs.some(seg => seg.name.toLowerCase().includes(q))
       ) : top50;
       if (state.ownership === 'SOE') out = out.filter(x => x.s.own_type === '央企' || x.s.own_type === '地方国企');
       else if (state.ownership !== 'ALL') out = out.filter(x => x.s.own_type === state.ownership);
@@ -525,7 +548,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       if (state.sortBy !== 'default') {
         const dir = state.sortAsc ? 1 : -1;
-        const val = x => ({ holder: x.s.top_holder_pct ?? -1, score: x.m.score, return: x.m.totalR, payout: x.s.payout ?? x.s.payout_ttm ?? -1, fcf: x.s.fcf_cov ?? -99, debt: x.s.idebt ?? x.s.debt_asset ?? 999, cagr: x.s.dps_cagr ?? -99, roic: (x.s.is_financial ? x.s.roe : x.s.roic) ?? -99 }[state.sortBy] ?? x.rank);
+        const val = x => ({ holder: x.s.top_holder_pct ?? -1, score: x.m.score, return: x.m.totalR, payout: x.s.payout ?? x.s.payout_ttm ?? -1, fcf: x.s.fcf_cov ?? -99, debt: x.s.idebt ?? x.s.debt_asset ?? 999, growth: x.s.ttm_np_yoy ?? x.s.q_np_yoy ?? -999, cagr: x.s.dps_cagr ?? -99, roic: (x.s.is_financial ? x.s.roe : x.s.roic) ?? -99 }[state.sortBy] ?? x.rank);
         out = [...out].sort((a, b) => (val(a) - val(b)) * dir);
       }
       return { top50, fullCount: fullRanked.length, isSearching: !!q, filtered: out };
@@ -538,7 +561,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const sC = top50.filter(x => x.m.grade === 'S').length, aC = top50.filter(x => x.m.grade === 'A').length;
       const avgY = top50.reduce((a, x) => a + x.m.totalR, 0) / Math.max(1, top50.length);
       const mcapTag = state.mcap > 0 ? ` · 市值 ≥${state.mcap}亿` : '';
-      document.getElementById('tab-subtitle').innerHTML = `<span>${tabObj.desc()}${mcapTag}</span><span class="tabular-nums">Top ${top50.length} 统计：S级 <b class="text-[var(--success)]">${sC}</b> · A级 <b class="text-[var(--primary)]">${aC}</b> · 均回报 <b class="text-[var(--foreground)]">${avgY.toFixed(2)}%</b> · 点击任意行看完整体检卡</span>`;
+      document.getElementById('tab-subtitle').innerHTML = `<span>${tabObj.desc()}${mcapTag}</span><span class="tabular-nums">Top ${top50.length} 统计：S级 <b class="text-[var(--success)]">${sC}</b> · A级 <b class="text-[var(--primary)]">${aC}</b> · 均回报 <b class="text-[var(--foreground)]">${avgY.toFixed(2)}%</b> · 点击任意行看公司简介与完整体检卡</span>`;
       document.getElementById('row-counter').textContent = isSearching ? `深度池命中 ${filtered.length} / ${fullCount}` : `显示 ${filtered.length} / ${top50.length} · 池共 ${fullCount} 家`;
 
       const sth = (k, l, align = 'left') => `<th data-sort="${k}" class="py-2.5 px-2.5 font-semibold cursor-pointer select-none hover:text-[var(--foreground)] whitespace-nowrap ${align === 'right' ? 'text-right' : ''}">${l}${state.sortBy === k ? (state.sortAsc ? ' ▲' : ' ▼') : ''}</th>`;
@@ -551,6 +574,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         ${sth('payout', '分红率', 'right')}
         ${sth('fcf', '现金流 / FCF', 'right')}
         ${sth('debt', '负债健康', 'right')}
+        ${sth('growth', '毛净利 / 增长', 'right')}
         ${sth('cagr', '10年 + TTM 分红')}
         ${sth('roic', '经营天花板')}
       </tr>`;
@@ -561,20 +585,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
 
       const tbody = document.getElementById('table-body');
-      if (!filtered.length) { tbody.innerHTML = '<tr><td colspan="10" class="py-12 text-center text-[var(--muted-foreground)]">当前筛选条件下无匹配公司，可点击上方「重置筛选」查看全部标的</td></tr>'; return; }
+      if (!filtered.length) { tbody.innerHTML = '<tr><td colspan="11" class="py-12 text-center text-[var(--muted-foreground)]">当前筛选条件下无匹配公司，可点击上方「重置筛选」查看全部标的</td></tr>'; return; }
 
       tbody.innerHTML = filtered.map(({ s, m, rank }, idx) => {
         const badges = [
           rank > 50 ? '<span class="px-1.5 py-0.5 rounded pill-muted">51+</span>' : '',
           s.is_financial ? '<span class="px-1.5 py-0.5 rounded pill-info">金融</span>' : '',
-          isHK ? `<span class="px-1.5 py-0.5 rounded pill-muted" title="${s.tax_label}（香港账户${s.hk_tax}% / 港股通${s.sc_tax}%）">${shortTax(s)}</span>` : '',
+          isHK ? `<span class="px-1.5 py-0.5 rounded pill-muted" title="${esc(s.tax_label)}（香港账户${s.hk_tax}% / 港股通${s.sc_tax}%）">${shortTax(s)}</span>` : '',
           s.wow_new ? '<span class="px-1.5 py-0.5 rounded pill-good">新进</span>' : '',
-          ...s.flags.slice(0, 1).map(f => `<span class="px-1.5 py-0.5 rounded pill-warn" title="${s.flags.map(x => x.label + '：' + x.detail).join('；')}">⚠ ${f.label}${s.flags.length > 1 ? '+' + (s.flags.length - 1) : ''}</span>`),
+          ...s.flags.slice(0, 1).map(f => `<span class="px-1.5 py-0.5 rounded pill-warn" title="${esc(s.flags.map(x => x.label + '：' + x.detail).join('；'))}">⚠ ${esc(f.label)}${s.flags.length > 1 ? '+' + (s.flags.length - 1) : ''}</span>`),
         ].filter(Boolean).join('');
 
-        const ownTip = `性质：${s.own_type || '-'}&#10;实际控制人：${s.controller || '-'}&#10;第一大实体股东：${s.top_holder || '-'}${s.top_holder_pct !== null ? ' (' + s.top_holder_pct.toFixed(2) + '%)' : ''}${s.holder_date ? '&#10;截止日期：' + s.holder_date : ''}`;
+        const segSummary = s.rev_segs.length ? s.rev_segs.slice(0, 3).map(x => `${x.name} ${x.pct.toFixed(1)}%`).join(' · ') : '';
+        const nameTip = esc([s.profile ? `简介：${s.profile}` : '', segSummary ? `主营构成：${segSummary}` : ''].filter(Boolean).join('\n'));
+
+        const ownTip = esc(`性质：${s.own_type || '-'}\n实际控制人：${s.controller || '-'}\n第一大实体股东：${s.top_holder || '-'}${s.top_holder_pct !== null ? ' (' + s.top_holder_pct.toFixed(2) + '%)' : ''}${s.holder_date ? '\n截止日期：' + s.holder_date : ''}`);
         const ownHtml = `<div class="flex items-center gap-1.5 tabular-nums">${ownBadge(s.own_type)}<span class="font-semibold text-[var(--foreground)]">${s.top_holder_pct !== null ? s.top_holder_pct.toFixed(1) + '%' : '-'}</span></div>
-          <div class="text-[var(--muted-foreground)] truncate max-w-[126px] mt-0.5">${s.top_holder || s.controller || '-'}</div>`;
+          <div class="text-[var(--muted-foreground)] truncate max-w-[126px] mt-0.5">${esc(s.top_holder || s.controller || '-')}</div>`;
 
         const retHtml = isHK
           ? (() => {
@@ -602,19 +629,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           ? `<div class="tabular-nums font-medium">${s.fm.npl ? `不良 ${s.fm.npl.toFixed(2)}%` : `总负 ${fmtN(s.debt_asset, 1, '%')}`}</div><div class="text-[var(--muted-foreground)] tabular-nums mt-0.5">${s.fm.prov ? `拨备 ${s.fm.prov.toFixed(0)}%` : `PB ${fmtN(s.pb, 2, 'x')}`}</div>`
           : `<div class="tabular-nums font-semibold ${s.idebt !== null && s.idebt <= 15 ? 'text-[var(--success)]' : (s.idebt > 35 ? 'text-[var(--error)]' : '')}">有息 ${fmtN(s.idebt, 1, '%')}</div><div class="text-[var(--muted-foreground)] tabular-nums mt-0.5">总负 ${s.debt_asset !== null ? s.debt_asset.toFixed(0) + '%' : '-'} · ${s.net_debt_eq !== null ? (s.net_debt_eq < 0 ? '净现金' : '净债' + s.net_debt_eq.toFixed(0) + '%') : '-'}</div>`;
 
+        const mgLine = s.gm !== null ? `毛 ${s.gm.toFixed(1)}% · 净 ${s.nm !== null ? s.nm.toFixed(1) + '%' : '-'}` : `净利率 ${s.nm !== null ? s.nm.toFixed(1) + '%' : '-'}`;
+        const gTip = esc(`毛利率：${s.gm !== null ? s.gm.toFixed(2) + '%' : '金融/未披露'} · 净利率：${s.nm !== null ? s.nm.toFixed(2) + '%' : '-'}\n最新(${s.q_label || '-'})：营收 ${s.q_rev_yoy !== null ? (s.q_rev_yoy > 0 ? '+' : '') + s.q_rev_yoy.toFixed(1) + '%' : '-'} / 净利 ${s.q_np_yoy !== null ? (s.q_np_yoy > 0 ? '+' : '') + s.q_np_yoy.toFixed(1) + '%' : '-'}\n滚动TTM：营收 ${s.ttm_rev_yoy !== null ? (s.ttm_rev_yoy > 0 ? '+' : '') + s.ttm_rev_yoy.toFixed(1) + '%' : '-'} / 净利 ${s.ttm_np_yoy !== null ? (s.ttm_np_yoy > 0 ? '+' : '') + s.ttm_np_yoy.toFixed(1) + '%' : '-'}`);
+        const growthHtml = `<div class="tabular-nums font-medium text-[var(--foreground)]">${mgLine}</div><div class="text-[var(--muted-foreground)] tabular-nums mt-0.5">TTM 营${fmtS(s.ttm_rev_yoy, 0)} · 利${fmtS(s.ttm_np_yoy, 0)}</div>`;
+
         const effV = s.is_financial ? s.roe : (s.roic ?? s.roe), effL = s.is_financial ? 'ROE' : (s.roic !== null ? 'ROIC' : 'ROE');
         const qCls = s.quadrant === '高息排雷预警' ? 'pill-warn' : (s.quadrant === '红利+成长' ? 'pill-good' : (s.quadrant === 'Capex拐点潜伏' ? 'pill-info' : 'pill-muted'));
         const rankBadge = rank <= 3 ? `<span class="inline-flex items-center justify-center w-6 h-6 rounded-full rank-top font-bold">${rank}</span>` : `${rank}`;
 
         return `<tr class="row-hover cursor-pointer ${idx % 2 === 1 ? 'row-zebra' : ''}" data-code="${s.code}" data-mkt="${s.market}">
           <td class="sticky-rank py-3 px-2 text-center font-mono font-semibold text-[var(--muted-foreground)]">${rankBadge}</td>
-          <td class="sticky-name py-3 px-3">
+          <td class="sticky-name py-3 px-3" title="${nameTip}">
             <div class="flex items-baseline gap-1.5">
-              <span class="font-semibold text-[13px] text-[var(--foreground)] whitespace-nowrap">${s.name}</span>
+              <span class="font-semibold text-[13px] text-[var(--foreground)] whitespace-nowrap">${esc(s.name)}</span>
               <span class="font-mono text-[var(--muted-foreground)]">${isHK ? s.code + '.HK' : s.code}</span>
             </div>
             <div class="flex flex-wrap items-center gap-1 mt-1 text-[var(--muted-foreground)]">
-              <span class="truncate max-w-[82px]" title="${s.industry}">${s.industry}</span>
+              <span class="truncate max-w-[82px]" title="${esc(s.industry)}">${esc(s.industry)}</span>
               <span>·</span>
               <span class="tabular-nums">${fmtCap(s.mcap_yi, isHK ? '亿港' : '亿')}</span>
               ${badges}
@@ -629,6 +660,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <td class="py-3 px-2.5 text-right whitespace-nowrap">${payoutHtml}</td>
           <td class="py-3 px-2.5 text-right whitespace-nowrap">${cfHtml}</td>
           <td class="py-3 px-2.5 text-right whitespace-nowrap">${debtHtml}</td>
+          <td class="py-3 px-2.5 text-right whitespace-nowrap" title="${gTip}">${growthHtml}</td>
           <td class="py-3 px-2.5 whitespace-nowrap">
             <div class="flex items-center gap-2">
               ${spark10Y(s.div_10y, s.ttm_dps)}
@@ -638,8 +670,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               </div>
             </div>
           </td>
-          <td class="py-3 px-2.5 whitespace-nowrap" title="${s.ceiling_note}">
-            <div class="flex items-center gap-1.5"><span class="px-1.5 py-0.5 rounded font-medium ${qCls}">${s.quadrant}</span><span class="tabular-nums text-[var(--muted-foreground)]">${effL} ${fmtN(effV, 1, '%')}</span></div>
+          <td class="py-3 px-2.5 whitespace-nowrap" title="${esc(s.ceiling_note)}">
+            <div class="flex items-center gap-1.5"><span class="px-1.5 py-0.5 rounded font-medium ${qCls}">${esc(s.quadrant)}</span><span class="tabular-nums text-[var(--muted-foreground)]">${effL} ${fmtN(effV, 1, '%')}</span></div>
             <div class="text-[var(--muted-foreground)] tabular-nums mt-0.5">5Y营收 ${fmtS(s.rev_cagr, 1)} · 价 ${s.price.toFixed(2)}</div>
           </td>
         </tr>`;
@@ -652,8 +684,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!s) return;
       const m = calcMetrics(s), isHK = mkt === 'HK', w = PRESETS[state.preset].weights;
       document.getElementById('detail-header').innerHTML = `
-        <div class="flex flex-wrap items-center gap-2"><span class="px-2 py-0.5 rounded-md font-bold text-xs grade-${m.grade}">${m.grade} 级 · ${m.score.toFixed(1)} 分</span>${ownBadge(s.own_type, true)}<h2 class="text-base sm:text-lg font-bold tracking-tight">${s.name} <span class="font-mono text-[var(--muted-foreground)] text-sm font-normal">${isHK ? s.code + '.HK' : s.code}</span></h2></div>
-        <div class="text-xs text-[var(--muted-foreground)] mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5"><span>${s.industry}</span><span>·</span><span class="tabular-nums">现价 ${s.price.toFixed(2)} ${isHK ? 'HKD' : 'RMB'}</span><span>·</span><span class="tabular-nums">市值 ${fmtCap(s.mcap_yi, isHK ? '亿港元' : '亿元')}</span><span>·</span><span>PE ${fmtN(s.pe_ttm, 1, 'x')}</span><span>·</span><span>财报 ${s.report_date || '-'}</span></div>`;
+        <div class="flex flex-wrap items-center gap-2"><span class="px-2 py-0.5 rounded-md font-bold text-xs grade-${m.grade}">${m.grade} 级 · ${m.score.toFixed(1)} 分</span>${ownBadge(s.own_type, true)}<h2 class="text-base sm:text-lg font-bold tracking-tight">${esc(s.name)} <span class="font-mono text-[var(--muted-foreground)] text-sm font-normal">${isHK ? s.code + '.HK' : s.code}</span></h2></div>
+        <div class="text-xs text-[var(--muted-foreground)] mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5"><span>${esc(s.industry)}</span><span>·</span><span class="tabular-nums">现价 ${s.price.toFixed(2)} ${isHK ? 'HKD' : 'RMB'}</span><span>·</span><span class="tabular-nums">市值 ${fmtCap(s.mcap_yi, isHK ? '亿港元' : '亿元')}</span><span>·</span><span>PE ${fmtN(s.pe_ttm, 1, 'x')}</span><span>·</span><span>财报 ${s.report_date || '-'}</span></div>`;
 
       const kpiStrip = `<div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
         <div class="p-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]"><div class="text-xs text-[var(--muted-foreground)]">${isHK ? chObj().label : 'TTM 总回报'}</div><div class="text-base font-bold tabular-nums text-[var(--primary)] mt-0.5">${m.totalR.toFixed(2)}%</div></div>
@@ -662,24 +694,48 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="p-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]"><div class="text-xs text-[var(--muted-foreground)]">${s.is_financial ? '不良贷款率' : '有息负债率'}</div><div class="text-base font-bold tabular-nums mt-0.5">${s.is_financial ? (s.fm.npl ? s.fm.npl.toFixed(2) + '%' : fmtN(s.debt_asset, 1, '%')) : fmtN(s.idebt, 1, '%')}</div></div>
       </div>`;
 
+      const segCols = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)'];
+      const segSum = s.rev_segs.reduce((a, x) => a + x.pct, 0) || 100;
+      const segBlock = s.rev_segs.length
+        ? `<div class="space-y-2 pt-2.5 border-t border-[var(--border)]">
+            <div class="flex items-center justify-between text-xs"><span class="font-medium text-[var(--foreground)]">主要收入占比</span><span class="text-[var(--muted-foreground)]">${esc(s.rev_segs_period || '最新披露')}</span></div>
+            <div class="w-full h-2.5 rounded-full bg-[var(--border)] overflow-hidden flex gap-px">${s.rev_segs.map((seg, i) => `<div style="width:${Math.max(2, seg.pct / Math.max(100, segSum) * 100).toFixed(1)}%;background:${segCols[i % 4]}" title="${esc(seg.name)} ${seg.pct.toFixed(1)}%"></div>`).join('')}</div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">${s.rev_segs.map((seg, i) => `<div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)]"><span class="flex items-center gap-1.5 min-w-0"><i class="w-2 h-2 rounded-sm shrink-0" style="background:${segCols[i % 4]}"></i><span class="truncate text-[var(--foreground)]" title="${esc(seg.name)}">${esc(seg.name)}</span></span><span class="tabular-nums font-semibold shrink-0">${seg.pct.toFixed(1)}%${seg.gm !== null ? `<span class="font-normal text-[var(--muted-foreground)]"> · 毛${seg.gm.toFixed(0)}%</span>` : ''}</span></div>`).join('')}</div>
+          </div>`
+        : '';
+
+      const profileBox = `<div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-3 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-1"><span class="font-semibold">公司简介与经营快照</span><span class="text-[var(--muted-foreground)]">财报期 ${s.report_date || '-'}</span></div>
+        ${s.profile ? `<div class="leading-relaxed text-[var(--foreground)]">${esc(s.profile)}</div>` : ''}
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 text-center">
+          <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">销售毛利率</div><div class="text-sm font-bold tabular-nums mt-0.5">${s.gm !== null ? s.gm.toFixed(1) + '%' : (s.is_financial ? '<span class="text-xs font-normal text-[var(--muted-foreground)]">金融不适用</span>' : '-')}</div></div>
+          <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">销售净利率</div><div class="text-sm font-bold tabular-nums mt-0.5">${s.nm !== null ? s.nm.toFixed(1) + '%' : '-'}</div></div>
+          <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">最新营收 (${esc(s.q_label || '单季')})</div><div class="text-sm font-bold tabular-nums mt-0.5">${fmtS(s.q_rev_yoy, 1)}</div></div>
+          <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">最新净利 (${esc(s.q_label || '单季')})</div><div class="text-sm font-bold tabular-nums mt-0.5">${fmtS(s.q_np_yoy, 1)}</div></div>
+          <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">TTM 营收增长</div><div class="text-sm font-bold tabular-nums mt-0.5">${fmtS(s.ttm_rev_yoy, 1)}</div></div>
+          <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">TTM 净利增长</div><div class="text-sm font-bold tabular-nums mt-0.5">${fmtS(s.ttm_np_yoy, 1)}</div></div>
+        </div>
+        ${segBlock}
+      </div>`;
+
       const govBox = `<div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-2 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-1"><span class="font-semibold">公司性质与大股东持股</span><span class="text-[var(--muted-foreground)]">${s.holder_date ? '截至 ' + s.holder_date : '公开披露口径'} · 剔除名义账户/离岸信托</span></div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-          <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">企业性质 / 实际控制人</div><div class="mt-1 flex flex-wrap items-center gap-1.5">${ownBadge(s.own_type, true)}<span class="font-medium text-[var(--foreground)]">${s.controller || '-'}</span></div></div>
-          <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)] sm:col-span-2"><div class="text-[var(--muted-foreground)]">第一大实体股东及持股比例</div><div class="mt-1 flex items-baseline justify-between gap-2"><span class="font-medium text-[var(--foreground)] truncate" title="${s.top_holder || '-'}">${s.top_holder || '-'}</span><span class="text-sm font-bold tabular-nums text-[var(--primary)] shrink-0">${s.top_holder_pct !== null ? s.top_holder_pct.toFixed(2) + '%' : '-'}</span></div></div>
+          <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">企业性质 / 实际控制人</div><div class="mt-1 flex flex-wrap items-center gap-1.5">${ownBadge(s.own_type, true)}<span class="font-medium text-[var(--foreground)]">${esc(s.controller || '-')}</span></div></div>
+          <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)] sm:col-span-2"><div class="text-[var(--muted-foreground)]">第一大实体股东及持股比例</div><div class="mt-1 flex items-baseline justify-between gap-2"><span class="font-medium text-[var(--foreground)] truncate" title="${esc(s.top_holder || '-')}">${esc(s.top_holder || '-')}</span><span class="text-sm font-bold tabular-nums text-[var(--primary)] shrink-0">${s.top_holder_pct !== null ? s.top_holder_pct.toFixed(2) + '%' : '-'}</span></div></div>
         </div>
       </div>`;
 
       const retBox = isHK
         ? `<div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-2.5">
-            <div class="flex flex-wrap justify-between gap-1 text-xs"><span class="font-semibold">港股 TTM 双通道回报（${RAW.ttm_window} · ${s.tax_label}）</span><span class="text-[var(--muted-foreground)]">注册地：${s.extra_note || '-'}</span></div>
+            <div class="flex flex-wrap justify-between gap-1 text-xs"><span class="font-semibold">港股 TTM 双通道回报（${RAW.ttm_window} · ${esc(s.tax_label)}）</span><span class="text-[var(--muted-foreground)]">注册地：${esc(s.extra_note || '-')}</span></div>
             <div class="grid grid-cols-3 gap-2.5 text-center">
               <div class="p-2.5 rounded-lg border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">税前 TTM</div><div class="text-base font-bold tabular-nums mt-0.5">${s.sr_pretax.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)] mt-0.5">息${s.div_yield.toFixed(2)}%+缩股${s.buyback_yield.toFixed(2)}%</div></div>
               <div class="p-2.5 rounded-lg border border-[var(--primary)] bg-[var(--card)]"><div class="text-xs text-[var(--primary)] font-medium">香港账户(税${s.hk_tax}%)</div><div class="text-base font-bold tabular-nums text-[var(--primary)] mt-0.5">${s.sr_primary.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)] mt-0.5">息${s.div_hk.toFixed(2)}%+0税${s.buyback_yield.toFixed(2)}%</div></div>
               <div class="p-2.5 rounded-lg border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">港股通(税${s.sc_tax}%)</div><div class="text-base font-bold tabular-nums mt-0.5">${s.sr_sc.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)] mt-0.5">息${s.div_sc.toFixed(2)}%+0税${s.buyback_yield.toFixed(2)}%</div></div>
             </div>
             <div class="text-xs text-[var(--muted-foreground)]">港股通税耗：<b>${(s.sr_primary - s.sr_sc).toFixed(2)} 个百分点</b> · 5年不复权分位：<b>${fmtN(s.hist_pct, 0, '%')}</b></div>
-            ${s.hk_bb_note ? `<div class="text-xs px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)]">近1年回购核验：${s.hk_bb_note}</div>` : ''}
+            ${s.hk_bb_note ? `<div class="text-xs px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)]">近1年回购核验：${esc(s.hk_bb_note)}</div>` : ''}
           </div>`
         : `<div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-2.5">
             <div class="text-xs font-semibold">A股 TTM 股东回报拆解（${RAW.ttm_window} · 2×10Y中债 ${RAW.macro.cn_10y_double.toFixed(2)}% · 5年分位 ${fmtN(s.hist_pct, 0, '%')}）</div>
@@ -688,7 +744,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <div class="p-2.5 rounded-lg border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">TTM 股息率</div><div class="text-base font-bold tabular-nums mt-0.5">${s.div_yield.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)] mt-0.5">近12月每股 ${s.ttm_dps.toFixed(3)} 元</div></div>
               <div class="p-2.5 rounded-lg border border-[var(--border)] bg-[var(--card)]"><div class="text-xs text-[var(--muted-foreground)]">真注销回购</div><div class="text-base font-bold tabular-nums text-[var(--success)] mt-0.5">${s.buyback_yield.toFixed(2)}%</div><div class="text-xs text-[var(--muted-foreground)] mt-0.5">另激励回购 ${s.other_bb.toFixed(2)}%</div></div>
             </div>
-            ${s.extra_note ? `<div class="text-xs px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">近1年回购明细：${s.extra_note}</div>` : ''}
+            ${s.extra_note ? `<div class="text-xs px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">近1年回购明细：${esc(s.extra_note)}</div>` : ''}
           </div>`;
 
       const dims = [['return_quality', '股东回报与含金量'], ['cashflow', s.is_financial ? '盈利与资本充足(金融)' : '现金流与FCF覆盖'], ['balance_sheet', s.is_financial ? '资产质量与杠杆(金融)' : '资产负债表健康度'], ['dividend_history', '历史分红基因(稳定/增长)'], ['growth_ceiling', '未来经营天花板与效率']];
@@ -722,12 +778,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       const flBox = s.flags.length
-        ? `<div class="bg-[var(--background)] border rounded-xl p-3.5 space-y-1 text-xs" style="border-color:color-mix(in srgb,var(--error) 42%,transparent)"><div class="font-semibold text-[var(--error)]">风控红灯扣分（共 -${s.penalty} 分）</div>${s.flags.map(f => `<div>• <b>${f.label} (-${f.penalty}分)</b>：${f.detail}</div>`).join('')}</div>`
+        ? `<div class="bg-[var(--background)] border rounded-xl p-3.5 space-y-1 text-xs" style="border-color:color-mix(in srgb,var(--error) 42%,transparent)"><div class="font-semibold text-[var(--error)]">风控红灯扣分（共 -${s.penalty} 分）</div>${s.flags.map(f => `<div>• <b>${esc(f.label)} (-${f.penalty}分)</b>：${esc(f.detail)}</div>`).join('')}</div>`
         : `<div class="bg-[var(--background)] border rounded-xl px-3.5 py-2.5 text-xs text-[var(--success)] font-medium" style="border-color:color-mix(in srgb,var(--success) 42%,transparent)">✓ 未触发任何风控红灯扣分项</div>`;
 
-      document.getElementById('detail-content').innerHTML = `${kpiStrip}${govBox}${retBox}${flBox}
+      document.getElementById('detail-content').innerHTML = `${kpiStrip}${profileBox}${govBox}${retBox}${flBox}
         <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-2.5">
-          <div class="flex justify-between items-center text-xs"><span class="font-semibold">五维评分拆解（${PRESETS[state.preset].label}）</span><span class="px-2 py-0.5 rounded-md pill-info font-medium">${s.quadrant}</span></div>
+          <div class="flex justify-between items-center text-xs"><span class="font-semibold">五维评分拆解（${PRESETS[state.preset].label}）</span><span class="px-2 py-0.5 rounded-md pill-info font-medium">${esc(s.quadrant)}</span></div>
           ${dims.map(([k, l]) => `<div class="space-y-1"><div class="flex justify-between text-xs"><span>${l} <span class="text-[var(--muted-foreground)]">(${w[k]}%)</span></span><span class="font-mono font-semibold">${m.subs[k].toFixed(1)}</span></div><div class="w-full h-2 rounded-full bg-[var(--border)] overflow-hidden"><div class="h-full rounded-full" style="width:${m.subs[k]}%;background:${m.subs[k] >= 80 ? 'var(--success)' : m.subs[k] >= 60 ? 'var(--primary)' : 'var(--warning)'}"></div></div></div>`).join('')}
         </div>
         <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-1.5">
@@ -736,7 +792,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           ${divSvg}
         </div>
         ${cfBox}
-        <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-2 text-xs"><div class="font-semibold">未来经营天花板评估</div><div class="leading-relaxed">${s.ceiling_note}</div><div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-[var(--border)] text-[var(--muted-foreground)]"><div>5Y营收 ${fmtS(s.rev_cagr)}</div><div>5Y净利 ${fmtS(s.np_cagr)}</div><div>最新营收 ${fmtS(s.rev_yoy)}</div><div>最新净利 ${fmtS(s.np_yoy)}</div></div></div>`;
+        <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-2 text-xs"><div class="font-semibold">未来经营天花板评估</div><div class="leading-relaxed">${esc(s.ceiling_note)}</div><div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-[var(--border)] text-[var(--muted-foreground)]"><div>5Y营收 ${fmtS(s.rev_cagr)}</div><div>5Y净利 ${fmtS(s.np_cagr)}</div><div>累计营收 ${fmtS(s.rev_yoy)}</div><div>累计净利 ${fmtS(s.np_yoy)}</div></div></div>`;
 
       const md = document.getElementById('detail-modal'); md.classList.remove('hidden'); md.classList.add('flex');
     }
@@ -768,7 +824,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">1. A股回报与分红率</div><div>总回报 = TTM 股息率 + TTM 真注销回购率（自动剔除股权激励/员工持股回购）。5 年历史回报分位采用<b>不复权价格</b>对比历史派息。分红率同步呈现<b>最新年报分红率</b>与 <b>TTM 分红率</b>。</div></div>
             <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">2. 港股双税率与真实净缩股</div><div><b>香港账户</b>：H股/红筹 10%，本地/境外 0%；<b>港股通个人</b>：H股/本地 20%，红筹 28%。<br/>净回购按联交所近 365 天<b>真实净股本缩减率</b>核算，自动扣除零对价 RSU/期权增发稀释与高价回购错配（两通道均 0% 税）。</div></div>
             <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">3. 10年分红基因与“5年未降派息”</div><div>图表展示过去 <b>10 个财年（2016–2025）+ 最新 TTM</b> 复权每股分红；<b>“5年未降派息”</b>指近 5 个财年每股分红从未比上年减少超 5%（留 5% 汇率/尾差容差）。</div></div>
-            <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">4. 企业性质与大股东持股</div><div>按法定实际控制人与控股股东分为<b>央企 / 地方国企 / 民企 / 外资 / 公众无实控</b>（A+H 交叉核验一致）。第一大实体股东自动剔除 <b>HKSCC / 陆股通名义账户</b>与港股离岸家族信托受托人，同股东不同股类合并计入总股本占比。</div></div>
+            <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">4. 公司简介、性质与单季/TTM增长</div><div>企业性质分为<b>央企 / 地方国企 / 民企 / 外资 / 公众无实控</b>，大股东自动剔除 HKSCC 与离岸信托。单季增长按最新报告期拆分单季（港股半年报标的为半年度），<b>TTM 增长</b>为最近滚动 12 个月同比前 12 个月。</div></div>
           </div>
         </div>`;
     }
@@ -776,11 +832,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function exportCSV() {
       if (state.tab === 'radar') return;
       const isHK = state.tab.startsWith('hk_'), { filtered } = getRows();
-      const hdr = isHK ? ['排名','代码','名称','行业','市值(亿港元)','企业性质','实际控制人','第一大股东','大股东持股%','税务类型','评级','总分','当前回报%','香港账户%','港股通%','税前股息%','净回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','有息负债%','总负债%','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','象限','红灯'] : ['排名','代码','名称','行业','市值(亿)','企业性质','实际控制人','第一大股东','大股东持股%','评级','总分','TTM回报%','股息%','真注销回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','OCF(亿)','3年均FCF(亿)','有息负债%','总负债%','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','ROIC/ROE%','象限','红灯'];
+      const hdr = isHK
+        ? ['排名','代码','名称','行业','市值(亿港元)','企业性质','实际控制人','第一大股东','大股东持股%','税务类型','评级','总分','当前回报%','香港账户%','港股通%','税前股息%','净回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','有息负债%','总负债%','毛利率%','净利率%','最新报告期','单季营收增长%','单季净利增长%','TTM营收增长%','TTM净利增长%','主要收入占比','公司简介','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','象限','红灯']
+        : ['排名','代码','名称','行业','市值(亿)','企业性质','实际控制人','第一大股东','大股东持股%','评级','总分','TTM回报%','股息%','真注销回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','OCF(亿)','3年均FCF(亿)','有息负债%','总负债%','毛利率%','净利率%','最新报告期','单季营收增长%','单季净利增长%','TTM营收增长%','TTM净利增长%','主要收入占比','公司简介','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','ROIC/ROE%','象限','红灯'];
       const rows = filtered.map(({ s, m, rank }) => {
         const fl = s.flags.map(f => f.label).join(';');
-        return isHK ? [rank, s.code + '.HK', s.name, s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', s.tax_label, m.grade, m.score, m.totalR, s.sr_primary, s.sr_sc, s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.idebt ?? '', s.debt_asset ?? '', s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.quadrant, fl]
-          : [rank, s.code, s.name, s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', m.grade, m.score, m.totalR, s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.ocf_b ?? '', s.fcf_3y_b ?? s.fcf_b ?? '', s.idebt ?? '', s.debt_asset ?? '', s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.roic ?? s.roe ?? '', s.quadrant, fl];
+        const segStr = s.rev_segs.map(x => `${x.name} ${x.pct.toFixed(1)}%`).join(' / ');
+        return isHK
+          ? [rank, s.code + '.HK', s.name, s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', s.tax_label, m.grade, m.score, m.totalR, s.sr_primary, s.sr_sc, s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.idebt ?? '', s.debt_asset ?? '', s.gm ?? '', s.nm ?? '', s.q_label, s.q_rev_yoy ?? '', s.q_np_yoy ?? '', s.ttm_rev_yoy ?? '', s.ttm_np_yoy ?? '', segStr, s.profile, s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.quadrant, fl]
+          : [rank, s.code, s.name, s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', m.grade, m.score, m.totalR, s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.ocf_b ?? '', s.fcf_3y_b ?? s.fcf_b ?? '', s.idebt ?? '', s.debt_asset ?? '', s.gm ?? '', s.nm ?? '', s.q_label, s.q_rev_yoy ?? '', s.q_np_yoy ?? '', s.ttm_rev_yoy ?? '', s.ttm_np_yoy ?? '', segStr, s.profile, s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.roic ?? s.roe ?? '', s.quadrant, fl];
       });
       const csv = '\uFEFF' + [hdr, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
       const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' })); a.download = `shareholder_return_${state.tab}_${RAW.run_date}.csv`; a.click();

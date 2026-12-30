@@ -15,6 +15,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 import config
+from fetchers.fundamentals import clean_company_profile, compute_growth_and_margins, fetch_hk_mainop_batch
 from fetchers.ownership import classify_ownership, fetch_hk_a_crossref_batch, pick_hk_top_holder
 from fetchers.quotes import fetch_hk_quotes_gtimg
 
@@ -235,7 +236,7 @@ def _fetch_stage1_indicator(session: requests.Session, base: dict[str, Any]) -> 
         session,
         "RPT_HKF10_FN_MAININDICATOR",
         f'(SECUCODE="{base["secucode"]}")',
-        page_size=14,
+        page_size=22,
         sort_col="REPORT_DATE",
     )
     annuals = [x for x in rows if str(x.get("DATE_TYPE_CODE")) == "001"][:6]
@@ -382,6 +383,7 @@ def fetch_hk_deep_detail(
     belong_ind = str(prof.get("BELONG_INDUSTRY") or item["industry"]).strip()
     if belong_ind:
         item["industry"] = belong_ind
+    company_profile = clean_company_profile(prof.get("ORG_PROFILE"), prof.get("MAIN_BUSINESS"))
 
     # 1b. Major shareholder disclosure (RPT_HKF10_EQUITYCHG_HOLDER)
     holder_rows = _fetch_hk_dc(
@@ -398,7 +400,17 @@ def fetch_hk_deep_detail(
     tax_tier = _classify_hk_tax_tier(code, reg_place, org_name)
     sc_tax_rate, hk_tax_rate, tax_label = config.HK_TAX_RULES[tax_tier]
 
-    # 2. 5-year revenue, profit, ROE, ROIC from MAININDICATOR (all in CNY)
+    # 2. 5-year revenue, profit, ROE, ROIC & Q/TTM growth + margins from MAININDICATOR (all in CNY)
+    gm_growth = compute_growth_and_margins(
+        main_rows,
+        "OPERATE_INCOME",
+        "HOLDER_PROFIT",
+        "OPERATE_INCOME_YOY",
+        "HOLDER_PROFIT_YOY",
+        "GROSS_PROFIT_RATIO",
+        "NET_PROFIT_RATIO",
+        lambda r: str(r.get("DATE_TYPE_CODE") or ""),
+    )
     ann_chrono = list(reversed(annuals[:5]))
     rev_series = [_safe_float(x.get("OPERATE_INCOME")) for x in ann_chrono]
     np_series = [_safe_float(x.get("HOLDER_PROFIT")) for x in ann_chrono]
@@ -807,6 +819,14 @@ def fetch_hk_deep_detail(
         "profit_at_peak": profit_at_peak,
         "dilution_ratio": round(dilution_ratio, 2),
         "fin_metrics": {},
+        "company_profile": company_profile,
+        "gross_margin": gm_growth["gross_margin"],
+        "net_margin": gm_growth["net_margin"],
+        "latest_q_label": gm_growth["latest_q_label"],
+        "latest_q_rev_yoy": gm_growth["latest_q_rev_yoy"],
+        "latest_q_np_yoy": gm_growth["latest_q_np_yoy"],
+        "ttm_rev_yoy": gm_growth["ttm_rev_yoy"],
+        "ttm_np_yoy": gm_growth["ttm_np_yoy"],
     }
 
 
@@ -861,8 +881,9 @@ def collect_hk_dataset(macro: dict[str, Any], as_of: datetime | None = None) -> 
             except Exception as exc:
                 logger.warning("HK deep fetch failed for %s: %s", futs[fut], exc)
 
-    # Batch cross-reference A+H ORG_CODE for official actual controllers, then classify HK ownership
+    # Batch cross-reference A+H ORG_CODE for official actual controllers + fetch main revenue breakdown
     a_xref = fetch_hk_a_crossref_batch(session, [x.get("org_code", "") for x in detailed])
+    mainop_map = fetch_hk_mainop_batch(session, detailed)
     for rec in detailed:
         tied = rec.pop("_tied_holders", [])
         xr = a_xref.get(rec.get("org_code", "")) or {}
@@ -878,10 +899,15 @@ def collect_hk_dataset(macro: dict[str, Any], as_of: datetime | None = None) -> 
         )
         rec["ownership_type"] = own_type
         rec["actual_controller"] = ctrl_label
+        rb_period, rb_segs = mainop_map.get(rec["code"], ("", []))
+        rec["rev_breakdown_period"] = rb_period
+        rec["rev_breakdown"] = rb_segs
 
     logger.info(
-        "HK deep collection finished: %d stocks in %.1fs (holder pct coverage: %d)",
-        len(detailed), time.time() - t0, sum(1 for x in detailed if x.get("top_holder_pct") is not None),
+        "HK deep collection finished: %d stocks in %.1fs (holder pct coverage: %d, mainop coverage: %d)",
+        len(detailed), time.time() - t0,
+        sum(1 for x in detailed if x.get("top_holder_pct") is not None),
+        sum(1 for x in detailed if x.get("rev_breakdown")),
     )
     return {
         "universe_count": len(spot_list),

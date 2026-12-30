@@ -15,6 +15,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 import config
+from fetchers.fundamentals import clean_company_profile, compute_growth_and_margins, fetch_ashare_mainop_batch
 from fetchers.ownership import fetch_ashare_ownership_batch
 from fetchers.quotes import fetch_ashare_quotes_gtimg
 
@@ -331,13 +332,15 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
     code = base["code"]
     secucode = base["secucode"]
 
-    # 0. Exact industry classification (EM2016)
+    # 0. Exact industry classification (EM2016) & concise company profile
     org_rows = _fetch_datacenter(session, "RPT_F10_BASIC_ORGINFO", f'(SECUCODE="{secucode}")', page_size=1, sort_col="SECUCODE")
+    company_profile = ""
     if org_rows:
         em_ind = str(org_rows[0].get("EM2016") or "").strip()
         if em_ind:
             parts = [p.strip() for p in em_ind.split("-") if p.strip()]
             base = {**base, "industry": parts[-1] if len(parts) <= 2 else f"{parts[0]}-{parts[-1]}"}
+        company_profile = clean_company_profile(org_rows[0].get("ORG_PROFILE"), org_rows[0].get("MAIN_BUSINESS"))
 
     fin_flag = is_financial_industry(base["industry"])
 
@@ -346,6 +349,18 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
     annuals = [x for x in main_all if x.get("REPORT_TYPE") == "年报"][:6]
     latest_any = main_all[0] if main_all else {}
     latest_ann = annuals[0] if annuals else latest_any
+
+    _a_pcode = {"年报": "001", "中报": "002", "一季报": "003", "三季报": "004"}
+    gm_growth = compute_growth_and_margins(
+        main_all,
+        "TOTALOPERATEREVE",
+        "PARENTNETPROFIT",
+        "TOTALOPERATEREVETZ",
+        "PARENTNETPROFITTZ",
+        "XSMLL",
+        "XSJLL",
+        lambda r: _a_pcode.get(str(r.get("REPORT_TYPE") or ""), ""),
+    )
 
     if latest_any and is_financial_industry(base["industry"], str(latest_any.get("ORG_TYPE") or "")):
         fin_flag = True
@@ -636,6 +651,14 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
         "profit_at_peak": profit_at_peak,
         "dilution_ratio": dilution_ratio,
         "fin_metrics": fin_metrics,
+        "company_profile": company_profile,
+        "gross_margin": gm_growth["gross_margin"],
+        "net_margin": gm_growth["net_margin"],
+        "latest_q_label": gm_growth["latest_q_label"],
+        "latest_q_rev_yoy": gm_growth["latest_q_rev_yoy"],
+        "latest_q_np_yoy": gm_growth["latest_q_np_yoy"],
+        "ttm_rev_yoy": gm_growth["ttm_rev_yoy"],
+        "ttm_np_yoy": gm_growth["ttm_np_yoy"],
     }
 
 
@@ -716,8 +739,10 @@ def collect_ashare_dataset(macro: dict[str, Any], as_of: datetime | None = None)
         len(enriched), threshold, len(qualified_all), len(candidates),
     )
 
-    # Batch-fetch enterprise ownership type (央企/地方国企/民企/外资/公众) & top real shareholder
-    ownership_map = fetch_ashare_ownership_batch(session, [c["secucode"] for c in candidates])
+    # Batch-fetch enterprise ownership type (央企/地方国企/民企/外资/公众), top real shareholder & main revenue breakdown
+    cand_scs = [c["secucode"] for c in candidates]
+    ownership_map = fetch_ashare_ownership_batch(session, cand_scs)
+    mainop_map = fetch_ashare_mainop_batch(session, cand_scs)
 
     # Concurrent deep fetch
     detailed: list[dict[str, Any]] = []
@@ -732,6 +757,9 @@ def collect_ashare_dataset(macro: dict[str, Any], as_of: datetime | None = None)
                 rec["top_holder_name"] = own.get("top_holder_name") or ""
                 rec["top_holder_pct"] = own.get("top_holder_pct")
                 rec["holder_report_date"] = own.get("holder_report_date") or ""
+                rb_period, rb_segs = mainop_map.get(rec["secucode"], ("", []))
+                rec["rev_breakdown_period"] = rb_period
+                rec["rev_breakdown"] = rb_segs
                 detailed.append(rec)
             except Exception as exc:
                 logger.warning("A-share deep fetch failed for %s: %s", futs[fut], exc)
