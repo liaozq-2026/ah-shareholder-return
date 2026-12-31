@@ -372,16 +372,26 @@ def score_and_rank_datasets(
     a_pool_map: dict[str, dict[str, Any]] = {s["code"]: s for s in a_scored}
     hk_pool_map: dict[str, dict[str, Any]] = {s["code"]: s for s in hk_scored}
 
-    hk_score_top50_hk = sorted(hk_scored, key=lambda x: (x["score_hk"], x["shareholder_return_hk"]), reverse=True)[: config.HK_TOP_N]
-    hk_score_top50_sc = sorted(hk_scored, key=lambda x: (x["score_sc"], x["shareholder_return_sc"]), reverse=True)[: config.HK_TOP_N]
-    hk_yield_top50_hk = sorted(hk_scored, key=lambda x: (x["shareholder_return_hk"], x["score_hk"]), reverse=True)[: config.HK_TOP_N]
-    hk_yield_top50_sc = sorted(hk_scored, key=lambda x: (x["shareholder_return_sc"], x["score_sc"]), reverse=True)[: config.HK_TOP_N]
+    # Full HK Main Board Top 50 (evaluated under HK Local Account after-tax, since non-SC stocks require HK broker)
+    hk_all_score_top50 = sorted(hk_scored, key=lambda x: (x["score_hk"], x["shareholder_return_hk"]), reverse=True)[: config.HK_TOP_N]
+    hk_all_yield_top50 = sorted(hk_scored, key=lambda x: (x["shareholder_return_hk"], x["score_hk"]), reverse=True)[: config.HK_TOP_N]
+
+    # Stock Connect (港股通) Top 50 (strictly is_stock_connect == True)
+    hk_sc_scored = [s for s in hk_scored if s.get("is_stock_connect", True)]
+    hk_score_top50_hk = sorted(hk_sc_scored, key=lambda x: (x["score_hk"], x["shareholder_return_hk"]), reverse=True)[: config.HK_TOP_N]
+    hk_score_top50_sc = sorted(hk_sc_scored, key=lambda x: (x["score_sc"], x["shareholder_return_sc"]), reverse=True)[: config.HK_TOP_N]
+    hk_yield_top50_hk = sorted(hk_sc_scored, key=lambda x: (x["shareholder_return_hk"], x["score_hk"]), reverse=True)[: config.HK_TOP_N]
+    hk_yield_top50_sc = sorted(hk_sc_scored, key=lambda x: (x["shareholder_return_sc"], x["score_sc"]), reverse=True)[: config.HK_TOP_N]
 
     # Assign initial ranks
     for idx, s in enumerate(a_qualified_top50, 1):
         s["rank_qualified"] = idx
     for idx, s in enumerate(a_yield_top50, 1):
         s["rank_yield"] = idx
+    for idx, s in enumerate(hk_all_score_top50, 1):
+        s["rank_all_score_hk"] = idx
+    for idx, s in enumerate(hk_all_yield_top50, 1):
+        s["rank_all_yield_hk"] = idx
     for idx, s in enumerate(hk_score_top50_hk, 1):
         s["rank_score_hk"] = idx
     for idx, s in enumerate(hk_score_top50_sc, 1):
@@ -404,6 +414,10 @@ def score_and_rank_datasets(
             "a_avg_return_top50": round(sum(x["shareholder_return_ttm"] for x in a_qualified_top50) / max(1, len(a_qualified_top50)), 2),
             "hk_universe": hk_raw["universe_count"],
             "hk_deep_analyzed": hk_raw["deep_analyzed_count"],
+            "hk_all_universe": hk_raw.get("all_universe_count", hk_raw["universe_count"]),
+            "hk_all_deep_analyzed": hk_raw.get("all_deep_analyzed_count", hk_raw["deep_analyzed_count"]),
+            "hk_all_s_grade": sum(1 for x in hk_all_score_top50 if x["grade_hk"] == "S"),
+            "hk_all_avg_return_top50": round(sum(x["shareholder_return_hk"] for x in hk_all_score_top50) / max(1, len(hk_all_score_top50)), 2),
             "hk_s_grade_hk": sum(1 for x in hk_score_top50_hk if x["grade_hk"] == "S"),
             "hk_s_grade_sc": sum(1 for x in hk_score_top50_sc if x["grade_sc"] == "S"),
             "hk_avg_return_hk_top50": round(sum(x["shareholder_return_hk"] for x in hk_score_top50_hk) / max(1, len(hk_score_top50_hk)), 2),
@@ -414,6 +428,8 @@ def score_and_rank_datasets(
         "top50_codes": {
             "a_qualified": [x["code"] for x in a_qualified_top50],
             "a_yield": [x["code"] for x in a_yield_top50],
+            "hk_all_score": [x["code"] for x in hk_all_score_top50],
+            "hk_all_yield": [x["code"] for x in hk_all_yield_top50],
             "hk_score_hk": [x["code"] for x in hk_score_top50_hk],
             "hk_score_sc": [x["code"] for x in hk_score_top50_sc],
             "hk_yield_hk": [x["code"] for x in hk_yield_top50_hk],

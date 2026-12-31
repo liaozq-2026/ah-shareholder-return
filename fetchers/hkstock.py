@@ -102,71 +102,111 @@ def _compute_cagr(values_chrono: list[float]) -> float | None:
     return round(((end / start) ** (1.0 / n) - 1.0) * 100.0, 2)
 
 
-def fetch_hk_stock_connect_spot(session: requests.Session) -> dict[str, dict[str, Any]]:
-    """Fetch Southbound Stock Connect (港股通) eligible universe from EastMoney DC + live quotes via qt.gtimg.cn."""
-    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
-    # 1. Discover latest trade date for Southbound Stock Connect holdings
-    r0 = session.get(url, params={
-        "reportName": "RPT_MUTUAL_STOCK_HOLDRANKS",
-        "columns": "TRADE_DATE",
-        "pageSize": "1",
-        "pageNumber": "1",
-        "filter": '(INTERVAL_TYPE="1")(RN=1)',
-        "sortColumns": "TRADE_DATE",
-        "sortTypes": "-1",
-        "source": "WEB",
-        "client": "WEB",
-    }, timeout=config.REQUEST_TIMEOUT)
-    r0.raise_for_status()
-    rows0 = (r0.json().get("result") or {}).get("data") or []
-    latest_dt = str(rows0[0]["TRADE_DATE"])[:10] if rows0 else ""
+def fetch_hk_full_market_spot(session: requests.Session) -> tuple[dict[str, dict[str, Any]], int]:
+    """Fetch ALL HKEX Main Board stocks from EastMoney SECURITYINFO (with official Stock Connect flags) + live quotes via qt.gtimg.cn."""
+    sec_url = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+    all_codes: set[str] = set()
+    sc_codes: set[str] = set()
 
-    codes: list[str] = []
-    if latest_dt:
-        page = 1
-        while page <= 5:
-            rp = session.get(url, params={
-                "reportName": "RPT_MUTUAL_STOCK_HOLDRANKS",
-                "columns": "SECURITY_CODE,SECURITY_NAME",
+    # 1. Paginate RPT_HKF10_INFO_SECURITYINFO for all HKEX Main Board equities (~2,650 stocks in ~2.5s)
+    page = 1
+    while page <= 12:
+        try:
+            r = session.get(sec_url, params={
+                "reportName": "RPT_HKF10_INFO_SECURITYINFO",
+                "columns": "SECURITY_CODE,GANGGUTONGBIAODIHU,GANGGUTONGBIAODISHEN",
+                "filter": '(BOARD="主板")',
                 "pageSize": "500",
                 "pageNumber": str(page),
-                "filter": f'(INTERVAL_TYPE="1")(RN=1)(TRADE_DATE=\'{latest_dt}\')',
-                "sortColumns": "HOLD_MARKET_CAP",
-                "sortTypes": "-1",
-                "source": "WEB",
-                "client": "WEB",
             }, timeout=config.REQUEST_TIMEOUT)
-            rp.raise_for_status()
-            res = rp.json().get("result") or {}
+            r.raise_for_status()
+            res = r.json().get("result") or {}
             rows = res.get("data") or []
             if not rows:
                 break
             for row in rows:
                 c = str(row.get("SECURITY_CODE") or "").strip().zfill(5)
-                if c.isdigit():
-                    codes.append(c)
+                if c.isdigit() and len(c) == 5 and c.startswith("0"):
+                    all_codes.add(c)
+                    if row.get("GANGGUTONGBIAODIHU") == "是" or row.get("GANGGUTONGBIAODISHEN") == "是":
+                        sc_codes.add(c)
             if page >= int(res.get("pages") or 1):
                 break
             page += 1
+        except Exception as exc:
+            logger.warning("HK SECURITYINFO page %d failed: %s", page, exc)
+            break
 
-    # Always include major HK blue-chips / local cash cows (even if temporarily outside Southbound) or verify Stock Connect
-    # Note: keep pure Stock Connect list here; fetch live quotes in batch via qt.gtimg.cn
-    raw_quotes = fetch_hk_quotes_gtimg(codes)
+    # Fallback / supplement Stock Connect codes from RPT_MUTUAL_STOCK_HOLDRANKS if SECURITYINFO returned few SC flags
+    if len(sc_codes) < 300:
+        web_url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+        try:
+            r0 = session.get(web_url, params={
+                "reportName": "RPT_MUTUAL_STOCK_HOLDRANKS",
+                "columns": "TRADE_DATE",
+                "pageSize": "1",
+                "pageNumber": "1",
+                "filter": '(INTERVAL_TYPE="1")(RN=1)',
+                "sortColumns": "TRADE_DATE",
+                "sortTypes": "-1",
+                "source": "WEB",
+                "client": "WEB",
+            }, timeout=config.REQUEST_TIMEOUT)
+            rows0 = (r0.json().get("result") or {}).get("data") or []
+            latest_dt = str(rows0[0]["TRADE_DATE"])[:10] if rows0 else ""
+            if latest_dt:
+                for p in range(1, 5):
+                    rp = session.get(web_url, params={
+                        "reportName": "RPT_MUTUAL_STOCK_HOLDRANKS",
+                        "columns": "SECURITY_CODE",
+                        "pageSize": "500",
+                        "pageNumber": str(p),
+                        "filter": f'(INTERVAL_TYPE="1")(RN=1)(TRADE_DATE=\'{latest_dt}\')',
+                        "source": "WEB",
+                        "client": "WEB",
+                    }, timeout=config.REQUEST_TIMEOUT)
+                    res_p = rp.json().get("result") or {}
+                    for row in res_p.get("data") or []:
+                        c = str(row.get("SECURITY_CODE") or "").strip().zfill(5)
+                        if c.isdigit():
+                            sc_codes.add(c)
+                            all_codes.add(c)
+                    if p >= int(res_p.get("pages") or 1):
+                        break
+        except Exception as exc:
+            logger.warning("HK Stock Connect fallback failed: %s", exc)
+
+    # 2. Live quotes for ALL HKEX Main Board equities via qt.gtimg.cn (~4s)
+    raw_quotes = fetch_hk_quotes_gtimg(sorted(all_codes))
     stocks: dict[str, dict[str, Any]] = {}
+    sc_investable_count = 0
     for code, q in raw_quotes.items():
         if q["price"] < config.HK_MIN_PRICE_HKD:
             continue
-        if q["market_cap"] < config.HK_MIN_MCAP_HKD or q["turnover"] < config.HK_MIN_TURNOVER_HKD:
+        is_sc = code in sc_codes
+        mcap = q["market_cap"]
+        turn = q["turnover"]
+        # Investable criteria: >=30亿港元 & 日成交>=100万 (or >=100亿大蓝筹 & >=30万防半日市误杀)
+        ok_turn = (turn >= config.HK_ALL_MIN_TURNOVER_HKD) or (mcap >= 10_000_000_000 and turn >= 300_000)
+        if mcap < config.HK_ALL_MIN_MCAP_HKD or not ok_turn:
             continue
+        # Count SC investable under standard 50亿 threshold for macro display consistency
+        if is_sc and mcap >= config.HK_MIN_MCAP_HKD and ok_turn:
+            sc_investable_count += 1
         stocks[code] = {
             **q,
             "secucode": f"{code}.HK",
             "market": "HK",
             "industry": "其他",
+            "is_stock_connect": is_sc,
         }
 
-    logger.info("HK Stock Connect investable universe (as of %s, >=50亿港元 & 活跃): %d stocks", latest_dt, len(stocks))
-    return stocks
+    non_sc_cnt = sum(1 for x in stocks.values() if not x["is_stock_connect"])
+    logger.info(
+        "HK full Main Board investable universe (>=30亿港元 & 活跃): %d stocks (SC=%d, non-SC=%d; SC>=50亿=%d)",
+        len(stocks), len(stocks) - non_sc_cnt, non_sc_cnt, sc_investable_count,
+    )
+    return stocks, sc_investable_count
 
 
 def _parse_hk_dividend_hkd(plan_explain: str, cny_to_hkd: float, usd_to_hkd: float) -> tuple[float, bool]:
@@ -637,6 +677,8 @@ def fetch_hk_deep_detail(
             buyback_note = f"近1年回购{amt_yi:.1f}亿港元(毛缩股{gross_share_yield:.2f}%)，扣RSU/增发后真实净缩股{net_buyback_yield:.2f}% · 末次回购{last_dt_str}"
         else:
             buyback_note = f"近1年回购{amt_yi:.1f}亿港元(毛缩股{gross_share_yield:.2f}%)，计入净回购{net_buyback_yield:.2f}% · 末次回购{last_dt_str}"
+    elif ("-S" in item["name"] or "-SW" in item["name"]) and buyback_cf_ttm_cny > 0:
+        buyback_note = "美股二次上市(-S/-SW)，美股回购不在联交所逐日披露，暂不计入TTM净缩股"
 
     # Dual-channel after-tax Shareholder Returns (Buybacks are 0% tax in BOTH channels!)
     # Stock Connect (港股通)
@@ -831,40 +873,78 @@ def fetch_hk_deep_detail(
 
 
 def collect_hk_dataset(macro: dict[str, Any], as_of: datetime | None = None) -> dict[str, Any]:
-    """Run HK Stock Connect scan + 365d live HKEX buybacks -> pre-screen -> deep fundamental collection."""
+    """Run full HK Main Board scan (SC + non-SC) + 365d live HKEX buybacks -> pre-screen -> deep fundamental collection."""
     as_of = as_of or datetime.now()
     t0 = time.time()
     session = _build_session()
 
-    spot = fetch_hk_stock_connect_spot(session)
+    spot, sc_universe_count = fetch_hk_full_market_spot(session)
     daily_buybacks = fetch_hk_batch_ttm_buybacks(session, macro, as_of)
     spot_list = list(spot.values())
 
-    # Pre-select candidates: top 120 by dividend yield UNION top 45 by live 365d buyback yield UNION top 80 by market cap
     for x in spot_list:
         bb_hkd = (daily_buybacks.get(x["code"]) or {}).get("amt_hkd", 0.0)
         x["_est_bb_y"] = (bb_hkd / x["market_cap"] * 100.0) if x["market_cap"] > 0 else 0.0
 
-    by_div = sorted(
-        [x for x in spot_list if (x.get("gtimg_div_yield") or 0) <= 25.0],
+    # 1. Stock Connect deep candidates (up to HK_DEEP_CANDIDATES = 210, preserving full SC Top 50 quality)
+    sc_list = [x for x in spot_list if x["is_stock_connect"] and x["market_cap"] >= config.HK_MIN_MCAP_HKD]
+    sc_by_div = sorted(
+        [x for x in sc_list if (x.get("gtimg_div_yield") or 0) <= 25.0],
         key=lambda x: (x.get("gtimg_div_yield") or 0.0) + x["_est_bb_y"],
         reverse=True,
     )
-    by_bb = sorted([x for x in spot_list if x["_est_bb_y"] >= 0.3], key=lambda x: x["_est_bb_y"], reverse=True)
-    by_mcap = sorted(spot_list, key=lambda x: x["market_cap"], reverse=True)
+    sc_by_bb = sorted([x for x in sc_list if x["_est_bb_y"] >= 0.3], key=lambda x: x["_est_bb_y"], reverse=True)
+    sc_by_mcap = sorted(sc_list, key=lambda x: x["market_cap"], reverse=True)
 
-    cand_map: dict[str, dict[str, Any]] = {}
-    for x in by_div[:130]:
-        cand_map[x["code"]] = x
-    for x in by_bb[:45]:
-        cand_map[x["code"]] = x
-    for x in by_mcap[:100]:
-        cand_map[x["code"]] = x
-        if len(cand_map) >= config.HK_DEEP_CANDIDATES:
+    sc_cand_map: dict[str, dict[str, Any]] = {}
+    for x in sc_by_div[:130]:
+        sc_cand_map[x["code"]] = x
+    for x in sc_by_bb[:45]:
+        sc_cand_map[x["code"]] = x
+    for x in sc_by_mcap[:100]:
+        sc_cand_map[x["code"]] = x
+        if len(sc_cand_map) >= config.HK_DEEP_CANDIDATES:
             break
 
+    # 2. Non-Stock-Connect Main Board candidates (prioritized) + 30-50亿 SC fallback (up to HK_DEEP_CANDIDATES_NON_SC = 110)
+    non_sc_list = [x for x in spot_list if not x["is_stock_connect"]]
+    nsc_by_div = sorted(
+        [x for x in non_sc_list if (x.get("gtimg_div_yield") or 0) <= 25.0 and ((x.get("gtimg_div_yield") or 0.0) + x["_est_bb_y"]) > 0],
+        key=lambda x: (x.get("gtimg_div_yield") or 0.0) + x["_est_bb_y"],
+        reverse=True,
+    )
+    nsc_by_bb = sorted([x for x in non_sc_list if x["_est_bb_y"] >= 0.3], key=lambda x: x["_est_bb_y"], reverse=True)
+    nsc_by_mcap = sorted(non_sc_list, key=lambda x: x["market_cap"], reverse=True)
+
+    non_sc_cand_map: dict[str, dict[str, Any]] = {}
+    for x in nsc_by_div[:80]:
+        non_sc_cand_map[x["code"]] = x
+    for x in nsc_by_bb[:25]:
+        non_sc_cand_map[x["code"]] = x
+    for x in nsc_by_mcap[:40]:
+        if len(non_sc_cand_map) >= config.HK_DEEP_CANDIDATES_NON_SC:
+            break
+        non_sc_cand_map[x["code"]] = x
+
+    # If capacity remains under HK_DEEP_CANDIDATES_NON_SC, include 30-50亿 SC high-yield/buyback stocks
+    if len(non_sc_cand_map) < config.HK_DEEP_CANDIDATES_NON_SC:
+        sc_small = [
+            x for x in spot_list
+            if x["is_stock_connect"] and x["code"] not in sc_cand_map and (x.get("gtimg_div_yield") or 0) <= 25.0
+            and ((x.get("gtimg_div_yield") or 0.0) + x["_est_bb_y"]) > 0
+        ]
+        sc_small.sort(key=lambda x: (x.get("gtimg_div_yield") or 0.0) + x["_est_bb_y"], reverse=True)
+        for x in sc_small:
+            if len(non_sc_cand_map) >= config.HK_DEEP_CANDIDATES_NON_SC:
+                break
+            non_sc_cand_map[x["code"]] = x
+
+    cand_map = {**sc_cand_map, **non_sc_cand_map}
     pre_candidates = list(cand_map.values())
-    logger.info("HK Stock Connect investable=%d, deep_candidates=%d", len(spot_list), len(pre_candidates))
+    logger.info(
+        "HK deep candidates: total=%d (SC=%d, non-SC/extra=%d) from full Main Board=%d",
+        len(pre_candidates), len(sc_cand_map), len(non_sc_cand_map), len(spot_list),
+    )
 
     def _full_one(base: dict[str, Any]) -> dict[str, Any]:
         s1 = _fetch_stage1_indicator(session, base)
@@ -903,14 +983,17 @@ def collect_hk_dataset(macro: dict[str, Any], as_of: datetime | None = None) -> 
         rec["rev_breakdown_period"] = rb_period
         rec["rev_breakdown"] = rb_segs
 
+    sc_deep_cnt = sum(1 for x in detailed if x.get("is_stock_connect"))
     logger.info(
-        "HK deep collection finished: %d stocks in %.1fs (holder pct coverage: %d, mainop coverage: %d)",
-        len(detailed), time.time() - t0,
+        "HK deep collection finished: %d stocks (SC=%d, non-SC=%d) in %.1fs (holder=%d, mainop=%d)",
+        len(detailed), sc_deep_cnt, len(detailed) - sc_deep_cnt, time.time() - t0,
         sum(1 for x in detailed if x.get("top_holder_pct") is not None),
         sum(1 for x in detailed if x.get("rev_breakdown")),
     )
     return {
-        "universe_count": len(spot_list),
-        "deep_analyzed_count": len(detailed),
+        "universe_count": sc_universe_count,
+        "all_universe_count": len(spot_list),
+        "deep_analyzed_count": sc_deep_cnt,
+        "all_deep_analyzed_count": len(detailed),
         "candidates": detailed,
     }

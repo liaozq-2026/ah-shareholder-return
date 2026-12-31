@@ -125,6 +125,7 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
             "previous_date": None,
             "note": "首次建库快照（下周末自动更新后将开启周度进出榜追踪与分子/分母归因）",
             "a_qualified": {"entered": [], "dropped": [], "movers": []},
+            "hk_all_score": {"entered": [], "dropped": [], "movers": []},
             "hk_score_hk": {"entered": [], "dropped": [], "movers": []},
             "hk_score_sc": {"entered": [], "dropped": [], "movers": []},
         }
@@ -133,6 +134,9 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
         curr_a_map = {x["code"]: x for x in dataset.get("a_pool", [])}
         prev_hk_map = {x["code"]: x for x in prev_data.get("hk_pool", [])}
         curr_hk_map = {x["code"]: x for x in dataset.get("hk_pool", [])}
+
+        prev_hk_all_codes = prev_data.get("top50_codes", {}).get("hk_all_score") or prev_data.get("top50_codes", {}).get("hk_score_hk", [])
+        prev_hk_all_set = set(prev_hk_all_codes)
 
         # Annotate per-stock week-over-week deltas directly onto pool records
         for c, s in curr_a_map.items():
@@ -148,7 +152,7 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
                 old = prev_hk_map[c]
                 s["wow_price_pct"] = round((s["price"] - old["price"]) / old["price"] * 100.0, 2) if old.get("price") else None
                 s["wow_score_delta"] = round(s["score_hk"] - old.get("score_hk", s["score_hk"]), 1)
-                s["wow_new_entry"] = c not in set(prev_data.get("top50_codes", {}).get("hk_score_hk", []))
+                s["wow_new_entry"] = c not in prev_hk_all_set
             else:
                 s["wow_new_entry"] = True
 
@@ -160,6 +164,11 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
                 prev_data.get("top50_codes", {}).get("a_qualified", []),
                 dataset["top50_codes"]["a_qualified"],
                 prev_a_map, curr_a_map, "shareholder_return_ttm", "score",
+            ),
+            "hk_all_score": _diff_list(
+                prev_hk_all_codes,
+                dataset["top50_codes"]["hk_all_score"],
+                prev_hk_map, curr_hk_map, "shareholder_return_hk", "score_hk",
             ),
             "hk_score_hk": _diff_list(
                 prev_data.get("top50_codes", {}).get("hk_score_hk", []),

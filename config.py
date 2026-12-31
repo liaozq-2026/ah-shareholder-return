@@ -23,8 +23,11 @@ A_SHARE_TOP_N = 50
 
 HK_MIN_MCAP_HKD = 5_000_000_000           # 50 亿港元 (港股通池内)
 HK_MIN_PRICE_HKD = 0.50                   # 剔除仙股
-HK_MIN_TURNOVER_HKD = 3_000_000           # 日成交额 >= 300 万港元
-HK_DEEP_CANDIDATES = 210                  # 深度财务抓取候选数量 (高息 Top + 大市值回购巨头并集)
+HK_MIN_TURNOVER_HKD = 3_000_000           # 港股通日成交额 >= 300 万港元
+HK_ALL_MIN_MCAP_HKD = 3_000_000_000       # 30 亿港元 (全部港股主板门槛，剔除微盘老千股)
+HK_ALL_MIN_TURNOVER_HKD = 1_000_000       # 全部港股日成交额 >= 100 万港元 (百亿以上蓝筹放宽至 30 万防半日市误杀)
+HK_DEEP_CANDIDATES = 210                  # 港股通深度财务抓取候选数量
+HK_DEEP_CANDIDATES_NON_SC = 110           # 非港股通主板深度财务抓取候选数量
 HK_TOP_N = 50
 
 # Macro fallback defaults (overridden live on every run)
@@ -93,6 +96,7 @@ PRC_RESIDENT_RED_CHIPS = {
     "00392": "北京控股",
     "00363": "上海实业控股",
     "01199": "中远海运港口",
+    "00517": "中远海运国际",
     "00966": "中国太平",
     "00257": "光大环境",
     "00165": "中国光大控股",

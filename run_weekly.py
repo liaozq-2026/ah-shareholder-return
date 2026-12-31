@@ -60,7 +60,7 @@ def main() -> int:
         logger.info("=== [2/4] Collecting A-share universe, TTM dividends, true-cancel buybacks & 5Y financials ===")
         ashare_raw = collect_ashare_dataset(macro, as_of=hk_now)
 
-        logger.info("=== [3/4] Collecting HK Stock Connect universe, dual-tax returns, buybacks & 5Y financials ===")
+        logger.info("=== [3/4] Collecting full HK Main Board & Stock Connect universe, dual-tax returns, buybacks & 5Y financials ===")
         hk_raw = collect_hk_dataset(macro, as_of=hk_now)
 
         logger.info("=== [4/4] Running dual-track scoring, risk flags & weekly diff ===")
