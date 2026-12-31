@@ -217,6 +217,20 @@ def _pack_stock(s: dict[str, Any]) -> list[Any]:
         [[x["name"], x["pct"], x.get("gm")] for x in (s.get("rev_breakdown") or [])],  # 70 main revenue breakdown
         s.get("rev_breakdown_period", ""),                  # 71 revenue breakdown period
         1 if s.get("is_stock_connect", True) else 0,        # 72 HK: Stock Connect / US: ordinary (non-ADR)
+        (
+            [[x["amt"], x["shares"]] for x in (s.get("buyback_10y") or [])]
+            if any((x.get("amt") or 0) > 0 or (x.get("shares") or 0) > 0 for x in (s.get("buyback_10y") or []))
+            else []
+        ),                                                  # 73 10Y buyback [[amt_yi, shares_wan], ...]
+        s.get("ttm_buyback_amt", 0),                        # 74 TTM buyback amt (亿)
+        s.get("ttm_buyback_shares", 0),                     # 75 TTM cancelled/net-shrunk shares (万股)
+        s.get("buyback_10y_amt_total", 0),                  # 76 10Y+YTD cumulative buyback amt (亿)
+        s.get("buyback_10y_shares_total", 0),               # 77 10Y+YTD cumulative cancelled/shrunk shares (万股)
+        s.get("buyback_years_10y", 0),                      # 78 active buyback years in 10Y (0..10)
+        s.get("shares_chg_10y_pct"),                        # 79 10Y split-adjusted net share count change (%)
+        s.get("cancel_pct_10y", 0),                         # 80 10Y+YTD cancelled/shrunk shares as % of current shares
+        s.get("buyback_10y_other_amt", 0),                  # 81 A-share excluded non-cancel ESOP buyback amt (亿)
+        s.get("buyback_10y_basis", ""),                     # 82 buyback audit basis note
     ]
 
 
@@ -461,6 +475,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           rev_segs: (r[70] || []).map(x => ({ name: x[0], pct: x[1], gm: x[2] ?? null })),
           rev_segs_period: r[71] || '',
           is_sc: r[72] === undefined ? true : !!r[72],
+          bb_10y: (r[73] && r[73].length ? r[73] : yrs.map(() => [0, 0])).map((v, i) => ({ year: yrs[i] || '', amt: v[0] || 0, shares: v[1] || 0 })),
+          ttm_bb_amt: r[74] || 0,
+          ttm_bb_sh: r[75] || 0,
+          bb_tot_amt: r[76] || 0,
+          bb_tot_sh: r[77] || 0,
+          bb_yrs_10: r[78] || 0,
+          sh_chg_10y: r[79] ?? null,
+          cancel_pct_10y: r[80] || 0,
+          bb_other_amt: r[81] || 0,
+          bb_basis: r[82] || '',
         };
       });
     }
@@ -518,6 +542,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     };
     const fmtCap = (yi, u = '亿') => yi >= 10000 ? `${(yi / 10000).toFixed(2)}万${u}` : `${yi.toFixed(0)}${u}`;
     const fmtYiShort = v => v === null || v === undefined ? '-' : (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1));
+    const fmtShares = (wan, compact = false) => {
+      if (!wan || wan <= 0) return compact ? '0' : '0万股';
+      if (wan >= 10000) return `${(wan / 10000).toFixed(wan >= 100000 ? 1 : 2)}${compact ? '亿' : '亿股'}`;
+      return `${wan >= 100 ? wan.toFixed(0) : wan.toFixed(1)}${compact ? '万' : '万股'}`;
+    };
+    const fmtBbAmt = (yi, mkt, compact = false) => {
+      if (!yi || yi <= 0) return compact ? '0' : (mkt === 'US' ? '$0亿' : (mkt === 'HK' ? '0亿港' : '0亿'));
+      const pre = mkt === 'US' ? '$' : '';
+      const suf = compact ? '' : (mkt === 'US' ? '亿美元' : (mkt === 'HK' ? '亿港元' : '亿元'));
+      if (yi >= 10000) return `${pre}${(yi / 10000).toFixed(2)}万${compact ? '亿' : (mkt === 'US' ? '亿美元' : (mkt === 'HK' ? '亿港元' : '亿元'))}`;
+      return `${pre}${yi >= 100 ? yi.toFixed(0) : (yi >= 10 ? yi.toFixed(1) : yi.toFixed(2))}${suf}`;
+    };
     const gradeOf = sc => sc >= 85 ? 'S' : sc >= 75 ? 'A' : sc >= 65 ? 'B' : 'C';
 
     function calcMetrics(s, forceChannel = null) {
@@ -769,6 +805,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const rankBadge = rank <= 3 ? `<span class="inline-flex items-center justify-center w-6 h-6 rounded-full rank-top font-bold">${rank}</span>` : `${rank}`;
         const capStr = isUS ? `$${fmtCap(s.mcap_yi, '亿')}` : fmtCap(s.mcap_yi, isHK ? '亿港' : '亿');
 
+        const retTip = (s.bb_tot_amt > 0 || s.bb_tot_sh > 0 || s.sh_chg_10y !== null)
+          ? esc(`10年+最新累计回购：${fmtBbAmt(s.bb_tot_amt, s.market)} · ${isUS ? '净缩股' : (isHK ? '回购股数' : '真注销')} ${fmtShares(s.bb_tot_sh)}${s.sh_chg_10y !== null ? ` · 10年总股本变动 ${s.sh_chg_10y > 0 ? '+' : ''}${s.sh_chg_10y.toFixed(1)}%` : ''}（点击查看10年逐年明细）`)
+          : '';
         return `<tr class="row-hover cursor-pointer ${idx % 2 === 1 ? 'row-zebra' : ''}" data-code="${s.code}" data-mkt="${s.market}">
           <td class="sticky-rank py-3 px-2 text-center font-mono font-semibold text-[var(--muted-foreground)]">${rankBadge}</td>
           <td class="sticky-name py-3 px-3" title="${nameTip}">
@@ -788,7 +827,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="flex items-center gap-1.5"><span class="px-1.5 py-0.5 rounded font-bold grade-${m.grade}">${m.grade}</span><span class="font-bold text-sm tabular-nums">${m.score.toFixed(1)}</span></div>
             <div class="w-16 h-1.5 rounded-full bg-[var(--border)] mt-1.5 overflow-hidden"><div class="h-full rounded-full" style="width:${m.score}%;background:${m.grade === 'S' ? 'var(--success)' : m.grade === 'A' ? 'var(--primary)' : m.grade === 'B' ? 'var(--warning)' : 'var(--error)'}"></div></div>
           </td>
-          <td class="py-3 px-2.5 text-right whitespace-nowrap">${retHtml}</td>
+          <td class="py-3 px-2.5 text-right whitespace-nowrap" title="${retTip}">${retHtml}</td>
           <td class="py-3 px-2.5 text-right whitespace-nowrap">${payoutHtml}</td>
           <td class="py-3 px-2.5 text-right whitespace-nowrap">${cfHtml}</td>
           <td class="py-3 px-2.5 text-right whitespace-nowrap">${debtHtml}</td>
@@ -915,6 +954,56 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return `<rect x="${x}" y="${102 - h}" width="32" height="${h}" rx="4" fill="${fill}" opacity="${d.dps > 0 ? 0.92 : 0.2}"><title>${d.fullYear}: ${d.dps}</title></rect><text x="${x + 16}" y="${97 - h}" text-anchor="middle" font-size="12" font-weight="${d.isTtm ? '700' : '400'}" fill="${d.isTtm ? 'var(--success)' : 'var(--foreground)'}">${lblVal}</text><text x="${x + 16}" y="122" text-anchor="middle" font-size="12" font-weight="${d.isTtm ? '700' : '400'}" fill="${d.isTtm ? 'var(--success)' : 'var(--muted-foreground)'}">${d.label}</text>`;
       }).join('')}</svg>`;
 
+      const bbCurr = isUS ? '亿美元' : (isHK ? '亿港元' : '亿元');
+      const bbShName = isUS ? '复权净缩股' : (isHK ? '回购股数' : '真注销股数');
+      const bbShShort = isUS ? '净缩股' : (isHK ? '回购股' : '注销股');
+      const bbTitle = isUS ? '过去 10 年及最新 TTM 现金回购金额与净缩股数' : (isHK ? '过去 10 年及最新 TTM 回购金额与股数' : '过去 10 年及最新 TTM 真注销回购金额与股数');
+      const shChgStr = s.sh_chg_10y === null ? '<span class="text-[var(--muted-foreground)]">-</span>' : `<span class="${s.sh_chg_10y < -0.5 ? 'text-[var(--success)]' : (s.sh_chg_10y > 5 ? 'text-[var(--warning)]' : 'text-[var(--foreground)]')} tabular-nums">${s.sh_chg_10y > 0 ? '+' : ''}${s.sh_chg_10y.toFixed(1)}%</span>`;
+      const hasBb10 = s.bb_tot_amt > 0 || s.bb_tot_sh > 0 || s.ttm_bb_amt > 0 || s.ttm_bb_sh > 0;
+      let bbBox = '';
+      if (hasBb10) {
+        const bbSeries = [...s.bb_10y.map(x => ({ label: "'" + String(x.year).slice(-2), fullYear: x.year, amt: x.amt, shares: x.shares, isTtm: false })), { label: 'TTM', fullYear: 'TTM(近12月)', amt: s.ttm_bb_amt, shares: s.ttm_bb_sh, isTtm: true }];
+        const maxBbA = Math.max(...bbSeries.map(x => x.amt), 0.01);
+        const maxBbS = Math.max(...bbSeries.map(x => x.shares), 0.01);
+        const bbSvg = `<svg viewBox="0 0 550 132" class="w-full h-32">${divGrid}${bbSeries.map((d, i) => {
+          const x = 8 + i * 49;
+          const hA = d.amt > 0 ? Math.max(3, Math.round((d.amt / maxBbA) * 78)) : 2;
+          const hS = d.shares > 0 ? Math.max(3, Math.round((d.shares / maxBbS) * 78)) : 2;
+          const fA = d.isTtm ? 'var(--chart-2)' : 'var(--chart-1)';
+          const fS = d.isTtm ? 'var(--primary)' : 'var(--chart-4)';
+          const topLbl = d.amt > 0 ? (d.amt >= 100 ? d.amt.toFixed(0) : (d.amt >= 10 ? d.amt.toFixed(1) : d.amt.toFixed(2))) : '';
+          const tip = `${d.fullYear} · 回购金额 ${fmtBbAmt(d.amt, s.market)} · ${bbShName} ${fmtShares(d.shares)}`;
+          return `${d.isTtm ? `<rect x="${x - 4}" y="6" width="42" height="122" rx="5" fill="var(--primary)" opacity="0.06"/>` : ''}<rect x="${x}" y="${102 - hA}" width="15" height="${hA}" rx="3" fill="${fA}" opacity="${d.amt > 0 ? 0.92 : 0.16}"><title>${tip}</title></rect><rect x="${x + 17}" y="${102 - hS}" width="15" height="${hS}" rx="3" fill="${fS}" opacity="${d.shares > 0 ? 0.88 : 0.16}"><title>${tip}</title></rect>${topLbl ? `<text x="${x + 16}" y="${97 - Math.max(hA, hS)}" text-anchor="middle" font-size="11" font-weight="${d.isTtm ? '700' : '400'}" fill="${d.isTtm ? 'var(--success)' : 'var(--foreground)'}">${topLbl}</text>` : ''}<text x="${x + 16}" y="122" text-anchor="middle" font-size="12" font-weight="${d.isTtm ? '700' : '400'}" fill="${d.isTtm ? 'var(--success)' : 'var(--muted-foreground)'}">${d.label}</text>`;
+        }).join('')}</svg>`;
+        const bbTblRows = `<div class="overflow-x-auto pt-1"><table class="w-full text-[11px] tabular-nums border-collapse text-center">
+          <thead><tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]"><th class="py-1 pr-1.5 text-left font-medium whitespace-nowrap">年度</th>${bbSeries.map(d => `<th class="py-1 px-1 font-medium ${d.isTtm ? 'text-[var(--success)] font-bold' : ''}">${d.label}</th>`).join('')}</tr></thead>
+          <tbody>
+            <tr class="border-b border-[var(--border)]"><td class="py-1 pr-1.5 text-left text-[var(--muted-foreground)] whitespace-nowrap">金额(${bbCurr})</td>${bbSeries.map(d => `<td class="py-1 px-1 ${d.amt > 0 ? (d.isTtm ? 'text-[var(--success)] font-semibold' : 'text-[var(--foreground)] font-medium') : 'text-[var(--muted-foreground)] opacity-50'}">${d.amt > 0 ? fmtBbAmt(d.amt, s.market, true) : '-'}</td>`).join('')}</tr>
+            <tr><td class="py-1 pr-1.5 text-left text-[var(--muted-foreground)] whitespace-nowrap">${bbShShort}</td>${bbSeries.map(d => `<td class="py-1 px-1 ${d.shares > 0 ? (d.isTtm ? 'text-[var(--primary)] font-semibold' : 'text-[var(--foreground)]') : 'text-[var(--muted-foreground)] opacity-50'}">${d.shares > 0 ? fmtShares(d.shares, true) : '-'}</td>`).join('')}</tr>
+          </tbody>
+        </table></div>`;
+        bbBox = `<div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-2.5">
+          <div class="flex flex-wrap justify-between items-center gap-1 text-xs">
+            <span class="font-semibold">${bbTitle}（${bbCurr} / 万股）</span>
+            <span class="text-[var(--muted-foreground)]"><i class="inline-block w-2 h-2 rounded-sm mr-1" style="background:var(--chart-1)"></i>回购金额 <i class="inline-block w-2 h-2 rounded-sm mx-1" style="background:var(--chart-4)"></i>${bbShShort}</span>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-center">
+            <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">10年+最新回购额</div><div class="text-sm font-bold tabular-nums text-[var(--foreground)] mt-0.5">${fmtBbAmt(s.bb_tot_amt, s.market)}</div><div class="text-[11px] text-[var(--muted-foreground)] tabular-nums mt-0.5">TTM ${fmtBbAmt(s.ttm_bb_amt, s.market)}</div></div>
+            <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">10年+最新${bbShName}</div><div class="text-sm font-bold tabular-nums text-[var(--primary)] mt-0.5">${fmtShares(s.bb_tot_sh)}</div><div class="text-[11px] text-[var(--muted-foreground)] tabular-nums mt-0.5">占缩股前股本 ${s.cancel_pct_10y.toFixed(1)}%</div></div>
+            <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">10年总股本变动</div><div class="text-sm font-bold mt-0.5">${shChgStr}</div><div class="text-[11px] text-[var(--muted-foreground)] mt-0.5">${s.sh_chg_10y !== null && s.sh_chg_10y < 0 ? '净缩股增厚EPS' : '拆股/送转复权口径'}</div></div>
+            <div class="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]"><div class="text-[var(--muted-foreground)]">10年回购频率</div><div class="text-sm font-bold tabular-nums text-[var(--foreground)] mt-0.5">${s.bb_yrs_10}/10年${s.ttm_bb_amt > 0 ? ' + TTM' : ''}</div><div class="text-[11px] text-[var(--muted-foreground)] tabular-nums mt-0.5">TTM缩股 ${fmtShares(s.ttm_bb_sh, true)}</div></div>
+          </div>
+          ${bbSvg}
+          ${bbTblRows}
+          <div class="text-[11px] text-[var(--muted-foreground)] pt-1 border-t border-[var(--border)] leading-relaxed">口径：${esc(s.bb_basis || '近10年完整财年 + TTM')}${s.bb_other_amt > 0 ? ` · 另剔除非注销用途（股权激励/员工持股等）回购 <b class="text-[var(--foreground)]">${s.bb_other_amt.toFixed(1)} 亿元</b>` : ''}</div>
+        </div>`;
+      } else {
+        bbBox = `<div class="bg-[var(--background)] border border-[var(--border)] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span class="text-[var(--muted-foreground)]"><b class="text-[var(--foreground)]">过去 10 年回购注销：</b>无实质注销回购记录${s.bb_other_amt > 0 ? `（另含非注销股权激励/员工持股回购 ${s.bb_other_amt.toFixed(1)} 亿元，已剔除）` : ''}</span>
+          <span class="text-[var(--muted-foreground)] tabular-nums">10年总股本复权变动：<b>${shChgStr}</b></span>
+        </div>`;
+      }
+
       const cfCurrNote = isUS ? '亿美元' : (isHK ? '亿元·RMB' : '亿元');
       const cfU = isUS ? '亿美元' : '亿';
       let cfBox = '';
@@ -951,6 +1040,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="text-xs text-[var(--muted-foreground)] tabular-nums">年报分红率：<b class="text-[var(--foreground)]">${s.payout !== null ? (s.payout > 999 ? '>999' : s.payout.toFixed(1)) + '%' : (s.div_yield > 0 ? '亏损分红' : '-')}</b> · TTM分红率：<b class="text-[var(--foreground)]">${s.payout_ttm !== null ? (s.payout_ttm > 999 ? '>999' : s.payout_ttm.toFixed(1)) + '%' : (s.pe_ttm !== null && s.pe_ttm < 0 && s.div_yield > 0 ? 'TTM亏损' : '-')}</b></div>
           ${divSvg}
         </div>
+        ${bbBox}
         ${cfBox}
         <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-3.5 space-y-2 text-xs"><div class="font-semibold">未来经营天花板评估</div><div class="leading-relaxed">${esc(s.ceiling_note)}</div><div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-[var(--border)] text-[var(--muted-foreground)]"><div>5Y营收 ${fmtS(s.rev_cagr)}</div><div>5Y净利 ${fmtS(s.np_cagr)}</div><div>累计营收 ${fmtS(s.rev_yoy)}</div><div>累计净利 ${fmtS(s.np_yoy)}</div></div></div>`;
 
@@ -986,7 +1076,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">1. A股回报与分红率</div><div>总回报 = TTM 股息率 + TTM 真注销回购率（自动剔除股权激励/员工持股回购）。5 年历史回报分位采用<b>不复权价格</b>对比历史派息。分红率同步呈现<b>最新年报分红率</b>与 <b>TTM 分红率</b>。</div></div>
             <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">2. 全部港股与港股通双池·双税率</div><div><b>全部港股</b>覆盖主板全市场 (≥30亿港元，含二次上市及 -SS 商业信托，不含 REITs)，按<b>香港账户</b>核算（H股/红筹 10%，本地/境外 0%）；<b>港股通</b>单独对照 20%/28% 税率。净回购按联交所真实净缩股率核算（0%税）。</div></div>
             <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">3. 美股锚定10Y美债·扣SBC净缩股</div><div>覆盖 NYSE/NASDAQ/AMEX 活跃美股 (≥$50亿)，支持 <b>W-8BEN 10%</b>（中国税务居民协定）与 <b>标准/港户 30%</b> 双税率对照；回购按现金回购与<b>拆股复权后真实总股本缩减率</b>取保守值，自动剔除 SBC 股权激励稀释与 mREIT 债券回购噪声。</div></div>
-            <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">4. 10年分红基因与单季/TTM增长</div><div>图表展示过去 <b>10 个财年（2016–2025）+ 最新 TTM</b> 拆股复权每股分红；<b>“5年未降派息”</b>指近 5 年从未比上年减少超 5%。单季增长按最新报告期拆分单季，<b>TTM 增长</b>为滚动 12 个月同比前 12 个月。</div></div>
+            <div class="p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] space-y-1.5"><div class="font-semibold text-[var(--primary)]">4. 10年分红与回购注销轨迹</div><div>个股详情同步展示过去 <b>10 年（2016–2025）+ 最新 TTM</b> 拆股复权每股分红与<b>回购金额/注销(净缩)股数</b>及 10 年总股本复权变动；A股仅计入注销减资回购，港美同步对照总股本净变动剔除 SBC 稀释。</div></div>
           </div>
         </div>`;
     }
@@ -995,18 +1085,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (state.tab === 'radar') return;
       const isHK = state.tab.startsWith('hk_'), isUS = state.tab.startsWith('us_'), { filtered } = getRows();
       const hdr = isHK
-        ? ['排名','代码','名称','是否港股通','行业','市值(亿港元)','企业性质','实际控制人','第一大股东','大股东持股%','税务类型','评级','总分','当前回报%','香港账户%','港股通%','税前股息%','净回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','有息负债%','总负债%','毛利率%','净利率%','最新报告期','单季营收增长%','单季净利增长%','TTM营收增长%','TTM净利增长%','主要收入占比','公司简介','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','象限','红灯']
+        ? ['排名','代码','名称','是否港股通','行业','市值(亿港元)','企业性质','实际控制人','第一大股东','大股东持股%','税务类型','评级','总分','当前回报%','香港账户%','港股通%','税前股息%','净回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','有息负债%','总负债%','毛利率%','净利率%','最新报告期','单季营收增长%','单季净利增长%','TTM营收增长%','TTM净利增长%','主要收入占比','公司简介','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','10年+最新回购额(亿港元)','10年+最新回购股数(万股)','10年总股本变动%','10年回购年数','象限','红灯']
         : isUS
-          ? ['排名','代码','名称','是否ADR','行业','市值(亿美元)','企业性质','实际控制人','第一大股东','大股东持股%','税务类型','评级','总分','当前回报%','W-8BEN 10%回报%','标准30%回报%','税前股息%','净缩股回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','OCF(亿美元)','3年均FCF(亿美元)','有息负债%','总负债%','毛利率%','净利率%','最新报告期','单季营收增长%','单季净利增长%','TTM营收增长%','TTM净利增长%','主要收入占比','公司简介','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','象限','红灯']
-          : ['排名','代码','名称','行业','市值(亿)','企业性质','实际控制人','第一大股东','大股东持股%','评级','总分','TTM回报%','股息%','真注销回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','OCF(亿)','3年均FCF(亿)','有息负债%','总负债%','毛利率%','净利率%','最新报告期','单季营收增长%','单季净利增长%','TTM营收增长%','TTM净利增长%','主要收入占比','公司简介','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','ROIC/ROE%','象限','红灯'];
+          ? ['排名','代码','名称','是否ADR','行业','市值(亿美元)','企业性质','实际控制人','第一大股东','大股东持股%','税务类型','评级','总分','当前回报%','W-8BEN 10%回报%','标准30%回报%','税前股息%','净缩股回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','OCF(亿美元)','3年均FCF(亿美元)','有息负债%','总负债%','毛利率%','净利率%','最新报告期','单季营收增长%','单季净利增长%','TTM营收增长%','TTM净利增长%','主要收入占比','公司简介','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','10年+最新回购额(亿美元)','10年+最新净缩股(万股)','10年总股本变动%','10年回购年数','象限','红灯']
+          : ['排名','代码','名称','行业','市值(亿)','企业性质','实际控制人','第一大股东','大股东持股%','评级','总分','TTM回报%','股息%','真注销回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','OCF(亿)','3年均FCF(亿)','有息负债%','总负债%','毛利率%','净利率%','最新报告期','单季营收增长%','单季净利增长%','TTM营收增长%','TTM净利增长%','主要收入占比','公司简介','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','10年+最新注销回购额(亿)','10年+最新注销股数(万股)','10年总股本变动%','10年回购年数','ROIC/ROE%','象限','红灯'];
       const rows = filtered.map(({ s, m, rank }) => {
         const fl = s.flags.map(f => f.label).join(';');
         const segStr = s.rev_segs.map(x => `${x.name} ${x.pct.toFixed(1)}%`).join(' / ');
         return isHK
-          ? [rank, s.code + '.HK', s.name, s.is_sc ? '是' : '否', s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', s.tax_label, m.grade, m.score, m.totalR, s.sr_primary, s.is_sc ? s.sr_sc : '', s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.idebt ?? '', s.debt_asset ?? '', s.gm ?? '', s.nm ?? '', s.q_label, s.q_rev_yoy ?? '', s.q_np_yoy ?? '', s.ttm_rev_yoy ?? '', s.ttm_np_yoy ?? '', segStr, s.profile, s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.quadrant, fl]
+          ? [rank, s.code + '.HK', s.name, s.is_sc ? '是' : '否', s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', s.tax_label, m.grade, m.score, m.totalR, s.sr_primary, s.is_sc ? s.sr_sc : '', s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.idebt ?? '', s.debt_asset ?? '', s.gm ?? '', s.nm ?? '', s.q_label, s.q_rev_yoy ?? '', s.q_np_yoy ?? '', s.ttm_rev_yoy ?? '', s.ttm_np_yoy ?? '', segStr, s.profile, s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.bb_tot_amt, s.bb_tot_sh, s.sh_chg_10y ?? '', s.bb_yrs_10, s.quadrant, fl]
           : isUS
-            ? [rank, s.code, s.name, s.is_sc ? '否' : '是', s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', s.tax_label, m.grade, m.score, m.totalR, s.sr_primary, s.sr_sc, s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.ocf_b ?? '', s.fcf_3y_b ?? s.fcf_b ?? '', s.idebt ?? '', s.debt_asset ?? '', s.gm ?? '', s.nm ?? '', s.q_label, s.q_rev_yoy ?? '', s.q_np_yoy ?? '', s.ttm_rev_yoy ?? '', s.ttm_np_yoy ?? '', segStr, s.profile, s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.quadrant, fl]
-            : [rank, s.code, s.name, s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', m.grade, m.score, m.totalR, s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.ocf_b ?? '', s.fcf_3y_b ?? s.fcf_b ?? '', s.idebt ?? '', s.debt_asset ?? '', s.gm ?? '', s.nm ?? '', s.q_label, s.q_rev_yoy ?? '', s.q_np_yoy ?? '', s.ttm_rev_yoy ?? '', s.ttm_np_yoy ?? '', segStr, s.profile, s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.roic ?? s.roe ?? '', s.quadrant, fl];
+            ? [rank, s.code, s.name, s.is_sc ? '否' : '是', s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', s.tax_label, m.grade, m.score, m.totalR, s.sr_primary, s.sr_sc, s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.ocf_b ?? '', s.fcf_3y_b ?? s.fcf_b ?? '', s.idebt ?? '', s.debt_asset ?? '', s.gm ?? '', s.nm ?? '', s.q_label, s.q_rev_yoy ?? '', s.q_np_yoy ?? '', s.ttm_rev_yoy ?? '', s.ttm_np_yoy ?? '', segStr, s.profile, s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.bb_tot_amt, s.bb_tot_sh, s.sh_chg_10y ?? '', s.bb_yrs_10, s.quadrant, fl]
+            : [rank, s.code, s.name, s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', m.grade, m.score, m.totalR, s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.ocf_b ?? '', s.fcf_3y_b ?? s.fcf_b ?? '', s.idebt ?? '', s.debt_asset ?? '', s.gm ?? '', s.nm ?? '', s.q_label, s.q_rev_yoy ?? '', s.q_np_yoy ?? '', s.ttm_rev_yoy ?? '', s.ttm_np_yoy ?? '', segStr, s.profile, s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.bb_tot_amt, s.bb_tot_sh, s.sh_chg_10y ?? '', s.bb_yrs_10, s.roic ?? s.roe ?? '', s.quadrant, fl];
       });
       const csv = '\uFEFF' + [hdr, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
       const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' })); a.download = `shareholder_return_${state.tab}_${RAW.run_date}.csv`; a.click();

@@ -808,6 +808,178 @@ def _classify_us_ownership(
     return "外资", f"{ctry or '境外'}公众(机构分散持股)"
 
 
+def fetch_us_buyback_10y(
+    session: requests.Session,
+    secucode: str,
+    market_cap: float,
+    price: float,
+    macro: dict[str, Any],
+    as_of: datetime,
+    split_events: list[tuple[datetime, float]] | None = None,
+    eq_pts: list[tuple[datetime, float]] | None = None,
+    gross_buyback_usd: float = 0.0,
+    net_buyback_yield: float = 0.0,
+) -> dict[str, Any]:
+    """Fetch 10-year (2016..2025) + TTM US cash buybacks (亿美元) & split-adjusted net share reduction (万股)."""
+    target_years = [str(as_of.year - i) for i in range(10, 0, -1)]
+    flt_code = f'(SECUCODE="{secucode}")'
+
+    # 1. Split events (needed if called standalone during backfill)
+    if split_events is None:
+        split_rows = _fetch_us_dc(session, "RPT_USF10_SH_SPLIT", flt_code, page_size=15, sort_col="EX_DIVIDEND_DATE")
+        split_events = _parse_split_events(split_rows)
+
+    # 2. 10+ years of annual cash buybacks + latest YTD current-year buyback (RPT_USSK_FN_CASHFLOW)
+    bb_rows = _fetch_us_dc(
+        session,
+        "RPT_USSK_FN_CASHFLOW",
+        f'{flt_code}(DATE_TYPE_CODE in ("001","004","002","003"))(ITEM_NAME in ("回购股份","购回股份","回购普通股"))',
+        page_size=60,
+        sort_col="REPORT_DATE",
+        columns="REPORT_DATE,DATE_TYPE_CODE,ITEM_NAME,AMOUNT,CURRENCY",
+    )
+    amt_by_yr: dict[str, float] = {}
+    ytd_cur_candidates: list[tuple[int, str, float]] = []
+    dtc_rank = {"001": 4, "004": 3, "002": 2, "003": 1}
+    cur_yr_str = str(as_of.year)
+    for r in bb_rows:
+        dt = str(r.get("REPORT_DATE") or "")[:10]
+        dtc = str(r.get("DATE_TYPE_CODE") or "")
+        amt_raw = abs(_safe_float(r.get("AMOUNT"), 0.0) or 0.0)
+        if len(dt) != 10 or amt_raw <= 0:
+            continue
+        amt_usd = amt_raw * _fx_to_usd(r.get("CURRENCY"), macro)
+        # Filter mREIT repo-financing cashflow anomalies (e.g. AGNC)
+        if market_cap > 0 and amt_usd > market_cap * 0.45:
+            continue
+        yr = dt[:4]
+        if dtc == "001" and yr in target_years:
+            amt_by_yr[yr] = max(amt_by_yr.get(yr, 0.0), amt_usd / 1e8)
+        elif yr == cur_yr_str and dtc in dtc_rank:
+            ytd_cur_candidates.append((dtc_rank[dtc], dt, amt_usd / 1e8))
+
+    ytd_extra_amt = 0.0
+    if ytd_cur_candidates:
+        ytd_cur_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        ytd_extra_amt = ytd_cur_candidates[0][2]
+
+    # 3. 10+ years of split-adjusted issued share counts (RPT_US10_INFO_EQUITY)
+    if eq_pts is None:
+        eq_rows = _fetch_us_dc(
+            session,
+            "RPT_US10_INFO_EQUITY",
+            flt_code,
+            page_size=140,
+            sort_col="CHANGE_DATE",
+            columns="CHANGE_DATE,ISSUED_COMMON_SHARES",
+        )
+        eq_pts = []
+        for r in eq_rows:
+            dt_s = str(r.get("CHANGE_DATE") or "")[:10]
+            sh = _safe_float(r.get("ISSUED_COMMON_SHARES"))
+            if len(dt_s) == 10 and sh and sh > 0:
+                try:
+                    dt_o = datetime.strptime(dt_s, "%Y-%m-%d")
+                    eq_pts.append((dt_o, sh * _split_factor_after(dt_o, split_events)))
+                except ValueError:
+                    continue
+        eq_pts.sort(key=lambda x: x[0], reverse=True)
+
+    # Latest split-adjusted share count per calendar year (2014..2026)
+    yr_end_sh: dict[str, float] = {}
+    for dt_o, sh_adj in eq_pts:
+        y = str(dt_o.year)
+        if y not in yr_end_sh:
+            yr_end_sh[y] = sh_adj
+
+    sh_by_yr: dict[str, float] = {}
+    for y in target_years:
+        sh_curr = yr_end_sh.get(y)
+        sh_prev = yr_end_sh.get(str(int(y) - 1))
+        if sh_curr and sh_prev and sh_prev > 0:
+            diff = sh_prev - sh_curr
+            red_pct = diff / sh_prev * 100.0
+            # Guard against corporate spin-offs (>25% single-year jump) and only credit positive net shrinkage
+            if diff > 0 and red_pct <= 25.0 and (amt_by_yr.get(y, 0.0) > 0 or red_pct <= 12.0):
+                sh_by_yr[y] = round(diff / 1e4, 1)
+            else:
+                sh_by_yr[y] = 0.0
+        else:
+            sh_by_yr[y] = 0.0
+
+    ytd_extra_sh = 0.0
+    if cur_yr_str in yr_end_sh and str(as_of.year - 1) in yr_end_sh:
+        sh_p = yr_end_sh[str(as_of.year - 1)]
+        sh_c = yr_end_sh[cur_yr_str]
+        if sh_p > 0 and sh_p > sh_c and (sh_p - sh_c) / sh_p <= 0.25:
+            ytd_extra_sh = round((sh_p - sh_c) / 1e4, 1)
+
+    # TTM net share reduction (aligned with net_buyback_yield so SBC-offset stocks show 0 net shrinkage)
+    cur_shares = eq_pts[0][1] if eq_pts else (market_cap / price if (market_cap > 0 and price > 0) else 0.0)
+    ttm_sh_wan = 0.0
+    if net_buyback_yield > 0 and cur_shares > 0:
+        if len(eq_pts) >= 2:
+            dt_now, sh_now = eq_pts[0]
+            best_prev = None
+            best_diff = 9999
+            for dt_p, sh_p in eq_pts[1:]:
+                span = (dt_now - dt_p).days
+                if 220 <= span <= 500 and abs(span - 365) < best_diff:
+                    best_diff = abs(span - 365)
+                    best_prev = (sh_p, span)
+            if best_prev and best_prev[0] > sh_now:
+                ann_sh = (best_prev[0] - sh_now) * (365.0 / best_prev[1])
+                if ann_sh / best_prev[0] <= 0.22:
+                    ttm_sh_wan = round(ann_sh / 1e4, 1)
+        if ttm_sh_wan <= 0:
+            ttm_sh_wan = round(cur_shares * (net_buyback_yield / 100.0) / 1e4, 1)
+
+    buyback_10y = [
+        {
+            "year": y,
+            "amt": round(amt_by_yr.get(y, 0.0), 2),
+            "shares": round(sh_by_yr.get(y, 0.0), 1),
+        }
+        for y in target_years
+    ]
+    amt_10y_tot = round(sum(x["amt"] for x in buyback_10y), 2)
+    sh_10y_tot = round(sum(x["shares"] for x in buyback_10y), 1)
+    bb_years_10y = sum(1 for x in buyback_10y if x["amt"] > 0 or x["shares"] > 0)
+
+    # 4. 10-year split-adjusted net total share count change % (baseline 2015..2019 -> latest)
+    shares_chg_10y_pct: float | None = None
+    if yr_end_sh and eq_pts:
+        old_cands = sorted(y for y in yr_end_sh if str(as_of.year - 11) <= y <= str(as_of.year - 7))
+        if old_cands:
+            sh_start = yr_end_sh[old_cands[0]]
+            sh_latest = eq_pts[0][1]
+            if sh_start > 0 and sh_latest > 0:
+                chg = (sh_latest - sh_start) / sh_start * 100.0
+                if -85.0 <= chg <= 250.0:
+                    shares_chg_10y_pct = round(chg, 1)
+
+    cur_shares_wan = cur_shares / 1e4 if cur_shares > 0 else 0.0
+    tot_sh_wan = sh_10y_tot + ytd_extra_sh
+    cancel_pct_10y = (
+        round(tot_sh_wan / (cur_shares_wan + tot_sh_wan) * 100.0, 2)
+        if cur_shares_wan > 0 and tot_sh_wan > 0
+        else 0.0
+    )
+
+    return {
+        "buyback_10y": buyback_10y,
+        "ttm_buyback_amt": round(gross_buyback_usd / 1e8, 2),
+        "ttm_buyback_shares": round(ttm_sh_wan, 1),
+        "buyback_10y_amt_total": round(amt_10y_tot + ytd_extra_amt, 2),
+        "buyback_10y_shares_total": round(sh_10y_tot + ytd_extra_sh, 1),
+        "buyback_years_10y": bb_years_10y,
+        "shares_chg_10y_pct": shares_chg_10y_pct,
+        "cancel_pct_10y": cancel_pct_10y,
+        "buyback_10y_other_amt": 0.0,
+        "buyback_10y_basis": "年报现金回购额 + 拆股复权后真实净缩股数（已扣SBC股权激励稀释）",
+    }
+
+
 def fetch_us_deep_detail(
     session: requests.Session,
     item: dict[str, Any],
@@ -1028,12 +1200,12 @@ def fetch_us_deep_detail(
     fcf_positive_years = sum(1 for v in fcf_ann_vals[-3:] if v > 0)
     capex_trend_down = len(capex_ann_vals) >= 2 and capex_ann_vals[-1] < capex_ann_vals[-2] * 0.92
 
-    # 7. True Net Share Reduction via RPT_US10_INFO_EQUITY (deducts SBC/RSU dilution & destroys mREIT repo noise!)
+    # 7. True Net Share Reduction via RPT_US10_INFO_EQUITY (10+ yr history: deducts SBC/RSU dilution & destroys mREIT repo noise!)
     eq_rows = _fetch_us_dc(
         session,
         "RPT_US10_INFO_EQUITY",
         flt_code,
-        page_size=24,
+        page_size=140,
         sort_col="CHANGE_DATE",
         columns="CHANGE_DATE,ISSUED_COMMON_SHARES",
     )
@@ -1318,8 +1490,22 @@ def fetch_us_deep_detail(
         code, item.get("country", ""), top_holder_name, top_holder_pct
     )
 
+    bb10 = fetch_us_buyback_10y(
+        session,
+        secucode,
+        mcap,
+        price,
+        macro,
+        as_of,
+        split_events=split_events,
+        eq_pts=eq_pts,
+        gross_buyback_usd=gross_buyback_usd,
+        net_buyback_yield=net_buyback_yield,
+    )
+
     return {
         **item,
+        **bb10,
         "industry": industry,
         "org_name": org_name,
         "reg_place": reg_place,

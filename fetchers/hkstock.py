@@ -396,6 +396,214 @@ def fetch_hk_batch_ttm_buybacks(
     return dict(agg)
 
 
+def fetch_hk_buyback_10y(
+    session: requests.Session,
+    secucode: str,
+    market_cap: float,
+    price: float,
+    total_shares: float | None,
+    macro: dict[str, Any],
+    as_of: datetime,
+    cf_ann_map: dict[str, dict[str, float]] | None = None,
+    annuals: list[dict[str, Any]] | None = None,
+    ttm_fallback_amt_hkd: float = 0.0,
+) -> dict[str, Any]:
+    """Fetch 10-year (2016..2025) + TTM HK buyback amounts (亿港元), repurchased shares (万股) & 10Y net share change."""
+    cny_to_hkd = macro.get("cny_to_hkd", 1.15)
+    usd_to_hkd = macro.get("usd_to_hkd", 7.80)
+    gbp_to_hkd = macro.get("gbp_to_hkd", 9.95)
+    fx_map = {
+        "HKD": 1.0,
+        "CNY": cny_to_hkd,
+        "RMB": cny_to_hkd,
+        "USD": usd_to_hkd,
+        "GBP": gbp_to_hkd,
+        "EUR": usd_to_hkd * 1.08,
+    }
+
+    target_years = [str(as_of.year - i) for i in range(10, 0, -1)]
+    start_10y = f"{target_years[0]}-01-01"
+    ttm_start = (as_of - timedelta(days=365)).strftime("%Y-%m-%d")
+    today_str = as_of.strftime("%Y-%m-%d")
+
+    amt_by_yr: dict[str, float] = defaultdict(float)
+    sh_by_yr: dict[str, float] = defaultdict(float)
+    ttm_amt_hkd = 0.0
+    ttm_sh = 0.0
+    ytd_extra_amt = 0.0
+    ytd_extra_sh = 0.0
+
+    # 1. Exact HKEX daily repurchase disclosures (RPT_HK_BUYBACK) over 2016..today
+    url_web = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    try:
+        page = 1
+        max_pages = 12
+        while page <= max_pages:
+            r = session.get(
+                url_web,
+                params={
+                    "reportName": "RPT_HK_BUYBACK",
+                    "columns": "TRADE_DATE,REPO_AMT,REPO_NUM,CURRENCY",
+                    "pageSize": "500",
+                    "pageNumber": str(page),
+                    "filter": f'(SECUCODE="{secucode}")(TRADE_DATE>=\'{start_10y}\')(TRADE_DATE<=\'{today_str}\')',
+                    "sortColumns": "TRADE_DATE",
+                    "sortTypes": "-1",
+                },
+                timeout=config.REQUEST_TIMEOUT,
+            )
+            res = (r.json().get("result") or {})
+            rows = res.get("data") or []
+            if not rows:
+                break
+            pages = int(res.get("pages") or 1)
+            max_pages = min(pages, 12)
+            for row in rows:
+                dt = str(row.get("TRADE_DATE") or "")[:10]
+                if len(dt) != 10:
+                    continue
+                amt = _safe_float(row.get("REPO_AMT"), 0.0) or 0.0
+                num = _safe_float(row.get("REPO_NUM"), 0.0) or 0.0
+                curr = str(row.get("CURRENCY") or "HKD").upper()
+                amt_hkd = amt * fx_map.get(curr, 1.0)
+                yr = dt[:4]
+                if yr in target_years:
+                    amt_by_yr[yr] += amt_hkd / 1e8
+                    sh_by_yr[yr] += num / 1e4
+                elif yr == str(as_of.year):
+                    ytd_extra_amt += amt_hkd / 1e8
+                    ytd_extra_sh += num / 1e4
+                if ttm_start <= dt <= today_str:
+                    ttm_amt_hkd += amt_hkd
+                    ttm_sh += num
+            if page >= max_pages:
+                break
+            page += 1
+    except Exception:
+        pass
+
+    # 2. Implied annual weighted shares (2015..2025) from RPT_HKF10_FN_MAININDICATOR (HOLDER_PROFIT / BASIC_EPS)
+    ann_rows = annuals or []
+    have_old = any(str(r.get("REPORT_DATE") or "")[:4] <= str(as_of.year - 9) for r in ann_rows)
+    if not have_old:
+        try:
+            ann_rows = _fetch_hk_dc(
+                session,
+                "RPT_HKF10_FN_MAININDICATOR",
+                f'(SECUCODE="{secucode}")(DATE_TYPE_CODE="001")',
+                page_size=13,
+                sort_col="REPORT_DATE",
+            ) or ann_rows
+        except Exception:
+            pass
+
+    implied_sh_by_yr: dict[str, float] = {}
+    for r in ann_rows:
+        yr = str(r.get("REPORT_DATE") or "")[:4]
+        hp = _safe_float(r.get("HOLDER_PROFIT"))
+        eps = _safe_float(r.get("BASIC_EPS"))
+        if yr and hp and eps and hp > 0 and eps > 0:
+            sh_est = hp / eps
+            if sh_est > 1e5:
+                implied_sh_by_yr[yr] = sh_est
+
+    # 3. Supplement annual cashflow buybacks (e.g. secondary/dual-listed ADS buybacks on NYSE/NASDAQ before HK primary)
+    cf_bb_by_yr: dict[str, float] = {}
+    if cf_ann_map:
+        for dt, dmap in cf_ann_map.items():
+            v = abs(dmap.get("回购股份", 0.0))
+            if v > 0:
+                cf_bb_by_yr[dt[:4]] = v * cny_to_hkd / 1e8
+    # Query targeted 10Y annual cashflow buybacks (tiny 12-row call) to reach back to 2016
+    try:
+        cf_bb_rows = _fetch_hk_dc(
+            session,
+            "RPT_HKF10_FN_CASHFLOW_PC",
+            f'(SECUCODE="{secucode}")(DATE_TYPE_CODE="001")(STD_ITEM_NAME="回购股份")',
+            page_size=12,
+            sort_col="REPORT_DATE",
+        )
+        for r in cf_bb_rows:
+            yr = str(r.get("REPORT_DATE") or "")[:4]
+            amt = abs(_safe_float(r.get("AMOUNT"), 0.0) or 0.0)
+            if yr and amt > 0:
+                cf_bb_by_yr[yr] = amt * cny_to_hkd / 1e8
+    except Exception:
+        pass
+
+    used_cf_supp = False
+    for y in target_years:
+        cf_yi = cf_bb_by_yr.get(y, 0.0)
+        if cf_yi > 0.1 and amt_by_yr.get(y, 0.0) < cf_yi * 0.5:
+            amt_by_yr[y] = cf_yi
+            used_cf_supp = True
+            if sh_by_yr.get(y, 0.0) <= 0:
+                prev_y = str(int(y) - 1)
+                sh_p = implied_sh_by_yr.get(prev_y)
+                sh_c = implied_sh_by_yr.get(y)
+                if sh_p and sh_c and sh_p > sh_c > 0 and (sh_p - sh_c) / sh_p <= 0.22:
+                    sh_by_yr[y] = (sh_p - sh_c) / 1e4
+
+    # Fallback TTM amount from cashflow if RPT_HK_BUYBACK had none (e.g. secondary-listed US ADS buybacks)
+    if ttm_amt_hkd <= 0 and ttm_fallback_amt_hkd > 0:
+        ttm_amt_hkd = ttm_fallback_amt_hkd
+        if price > 0:
+            ttm_sh = ttm_amt_hkd / price
+
+    buyback_10y = [
+        {
+            "year": y,
+            "amt": round(amt_by_yr.get(y, 0.0), 2),
+            "shares": round(sh_by_yr.get(y, 0.0), 1),
+        }
+        for y in target_years
+    ]
+    amt_10y_tot = round(sum(x["amt"] for x in buyback_10y), 2)
+    sh_10y_tot = round(sum(x["shares"] for x in buyback_10y), 1)
+    bb_years_10y = sum(1 for x in buyback_10y if x["amt"] > 0 or x["shares"] > 0)
+
+    # 4. 10-year net total share count change %
+    cur_shares = total_shares if (total_shares and total_shares > 0) else (market_cap / price if (market_cap > 0 and price > 0) else 0.0)
+    shares_chg_10y_pct: float | None = None
+    if implied_sh_by_yr:
+        old_candidates = sorted(y for y in implied_sh_by_yr if str(as_of.year - 11) <= y <= str(as_of.year - 7))
+        new_candidates = sorted(implied_sh_by_yr.keys(), reverse=True)
+        if old_candidates and new_candidates:
+            sh_old = implied_sh_by_yr[old_candidates[0]]
+            sh_ann_new = implied_sh_by_yr[new_candidates[0]]
+            # Prefer current issued shares if currency/class aligned with annual HP/EPS (within 15%)
+            sh_end = cur_shares if (cur_shares > 0 and sh_ann_new > 0 and abs(cur_shares - sh_ann_new) / sh_ann_new < 0.15) else sh_ann_new
+            if sh_old > 0 and sh_end > 0:
+                chg = (sh_end - sh_old) / sh_old * 100.0
+                if -85.0 <= chg <= 250.0:
+                    shares_chg_10y_pct = round(chg, 1)
+
+    cur_shares_wan = cur_shares / 1e4 if cur_shares > 0 else 0.0
+    tot_sh_wan = sh_10y_tot + ytd_extra_sh
+    cancel_pct_10y = (
+        round(tot_sh_wan / (cur_shares_wan + tot_sh_wan) * 100.0, 2)
+        if cur_shares_wan > 0 and tot_sh_wan > 0
+        else 0.0
+    )
+
+    return {
+        "buyback_10y": buyback_10y,
+        "ttm_buyback_amt": round(ttm_amt_hkd / 1e8, 2),
+        "ttm_buyback_shares": round(ttm_sh / 1e4, 1),
+        "buyback_10y_amt_total": round(amt_10y_tot + ytd_extra_amt, 2),
+        "buyback_10y_shares_total": round(sh_10y_tot + ytd_extra_sh, 1),
+        "buyback_years_10y": bb_years_10y,
+        "shares_chg_10y_pct": shares_chg_10y_pct,
+        "cancel_pct_10y": cancel_pct_10y,
+        "buyback_10y_other_amt": 0.0,
+        "buyback_10y_basis": (
+            "联交所逐日回购 + 年报现金流补齐(含海外ADR回购) · 对照10年总股本净变动"
+            if used_cf_supp
+            else "联交所逐日回购库(港交所回购通常注销) · 对照10年总股本净变动"
+        ),
+    }
+
+
 def fetch_hk_deep_detail(
     session: requests.Session,
     item: dict[str, Any],
@@ -783,8 +991,22 @@ def fetch_hk_deep_detail(
             below = sum(1 for y in yields_hist if y <= pretax_sr_regular)
             hist_yield_percentile = round(below / len(yields_hist) * 100.0, 1)
 
+    bb10 = fetch_hk_buyback_10y(
+        session,
+        secucode,
+        item["market_cap"],
+        item["price"],
+        item.get("total_shares"),
+        macro,
+        as_of,
+        cf_ann_map=cf_ann_map,
+        annuals=annuals,
+        ttm_fallback_amt_hkd=(buyback_cf_ttm_cny * cny_to_hkd) if (gross_buyback_hkd <= 0 and buyback_cf_ttm_cny > 0) else 0.0,
+    )
+
     return {
         **item,
+        **bb10,
         "org_code": org_code,
         "org_name": org_name,
         "reg_place": reg_place,

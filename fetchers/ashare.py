@@ -163,7 +163,7 @@ def _classify_buyback_objective(text: str) -> tuple[bool, str]:
     # Strip boilerplate fallback clause ("如未能在规定期限内使用/转让，未使用的部分将依法予以注销")
     cleaned = re.sub(r"(?:如|若)[^。；;]{0,50}?(?:未能|未在|期限届满)[^。；;]{0,60}?注销", "", text)
 
-    has_cancel = ("减少注册资本" in cleaned) or ("依法注销" in cleaned) or ("全部用于注销" in cleaned) or ("予以注销" in cleaned)
+    has_cancel = bool(re.search(r"减少[^，。,；;]{0,6}注册资本", cleaned)) or ("依法注销" in cleaned) or ("全部用于注销" in cleaned) or ("予以注销" in cleaned)
     has_incentive = any(k in cleaned for k in ("股权激励", "员工持股", "可转债", "转换公司可转债"))
     has_mv_maint = "维护公司价值及股东权益" in cleaned and "出售" in cleaned
 
@@ -280,6 +280,217 @@ def fetch_ashare_batch_buybacks(
         }
     logger.info("A-share batch buybacks loaded for %d stocks", len(result))
     return result
+
+
+def fetch_ashare_buyback_10y(
+    session: requests.Session,
+    code: str,
+    market_cap: float,
+    price: float,
+    as_of: datetime,
+    div_events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Fetch 10-year (2016..2025) + TTM true-cancellation buyback amount (亿元) and cancelled shares (万股) for an A-share."""
+    target_years = [str(as_of.year - i) for i in range(10, 0, -1)]
+    ttm_cutoff = as_of - timedelta(days=365)
+    amt_by_yr: dict[str, float] = defaultdict(float)
+    sh_by_yr: dict[str, float] = defaultdict(float)
+    ttm_amt = 0.0
+    ttm_sh = 0.0
+    ytd_extra_amt = 0.0
+    ytd_extra_sh = 0.0
+    other_10y_amt = 0.0
+    seen_codes: set[str] = set()
+
+    try:
+        r = session.get(
+            "https://datacenter-web.eastmoney.com/api/data/v1/get",
+            params={
+                "reportName": "RPTA_WEB_GETHGLIST_NEW",
+                "columns": "DIM_SCODE,REPURCODE,REPURPROGRESS,REPURAMOUNT,REPURNUM,REPURSTARTDATE,REPURENDDATE,UPD,REPUROBJECTIVE",
+                "pageSize": "80",
+                "pageNumber": "1",
+                "filter": f'(DIM_SCODE="{code}")',
+                "sortColumns": "UPD",
+                "sortTypes": "-1",
+                "source": "WEB",
+            },
+            timeout=config.REQUEST_TIMEOUT,
+        )
+        rows = ((r.json().get("result") or {}).get("data")) or []
+    except Exception:
+        rows = []
+
+    for row in rows:
+        plan_id = str(row.get("REPURCODE") or "")
+        prog = str(row.get("REPURPROGRESS") or "")
+        if not plan_id or plan_id in seen_codes or prog not in ("004", "006"):
+            continue
+        seen_codes.add(plan_id)
+
+        executed = _safe_float(row.get("REPURAMOUNT"), 0.0) or 0.0
+        repurnum = _safe_float(row.get("REPURNUM"), 0.0) or 0.0
+        if executed <= 0 and repurnum <= 0:
+            continue
+
+        upd_str = str(row.get("UPD") or "")[:10]
+        start_str = str(row.get("REPURSTARTDATE") or "")[:10]
+        end_str = str(row.get("REPURENDDATE") or "")[:10]
+        upd_dt = None
+        start_dt = None
+        end_dt = None
+        for s_val, attr in ((upd_str, "u"), (start_str, "s"), (end_str, "e")):
+            if len(s_val) == 10:
+                try:
+                    dt_v = datetime.strptime(s_val, "%Y-%m-%d")
+                    if attr == "u":
+                        upd_dt = dt_v
+                    elif attr == "s":
+                        start_dt = dt_v
+                    else:
+                        end_dt = dt_v
+                except ValueError:
+                    pass
+
+        if upd_dt is None and end_dt is None and start_dt is None:
+            continue
+        # Guard against later administrative notice updates shifting old plans into recent years
+        if upd_dt and end_dt and (start_dt is None or end_dt >= start_dt):
+            exec_dt = min(upd_dt, end_dt)
+        else:
+            exec_dt = upd_dt or end_dt or start_dt
+        if exec_dt is None or exec_dt > as_of + timedelta(days=5):
+            continue
+
+        obj = str(row.get("REPUROBJECTIVE") or "")
+        is_cancel, label = _classify_buyback_objective(obj)
+        weight = (0.5 if "混合" in label else 1.0) if is_cancel else 0.0
+
+        cancel_amt_yi = executed * weight / 1e8
+        cancel_sh_wan = repurnum * weight / 1e4
+        other_amt_yi = executed * (1.0 - weight) / 1e8
+
+        yr = str(exec_dt.year)
+        in_10y = yr in target_years
+        if in_10y:
+            amt_by_yr[yr] += cancel_amt_yi
+            sh_by_yr[yr] += cancel_sh_wan
+            other_10y_amt += other_amt_yi
+        elif exec_dt.year == as_of.year:
+            ytd_extra_amt += cancel_amt_yi
+            ytd_extra_sh += cancel_sh_wan
+            other_10y_amt += other_amt_yi
+
+        # TTM bucket (annualize multi-year plans > 420 days, matching fetch_ashare_batch_buybacks)
+        if exec_dt >= ttm_cutoff:
+            scale = 1.0
+            if start_dt:
+                span_days = max(1, (exec_dt - start_dt).days)
+                if span_days > 420:
+                    scale = 365.0 / span_days
+            ttm_amt += cancel_amt_yi * scale
+            ttm_sh += cancel_sh_wan * scale
+
+    buyback_10y = [
+        {
+            "year": y,
+            "amt": round(amt_by_yr.get(y, 0.0), 2),
+            "shares": round(sh_by_yr.get(y, 0.0), 1),
+        }
+        for y in target_years
+    ]
+    amt_10y_tot = round(sum(x["amt"] for x in buyback_10y), 2)
+    sh_10y_tot = round(sum(x["shares"] for x in buyback_10y), 1)
+    bb_years_10y = sum(1 for x in buyback_10y if x["amt"] > 0 or x["shares"] > 0)
+
+    # Split-adjusted 10Y total share count change via RPT_F10_EH_EQUITY (earliest >= 2015-01-01 vs latest)
+    shares_chg_10y_pct: float | None = None
+    secucode = f"{code}.SH" if code.startswith(("6", "9")) else (f"{code}.BJ" if code.startswith(("8", "4", "92")) else f"{code}.SZ")
+    try:
+        r_old = session.get(
+            "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+            params={
+                "reportName": "RPT_F10_EH_EQUITY",
+                "columns": "END_DATE,TOTAL_SHARES",
+                "filter": f'(SECUCODE="{secucode}")(END_DATE>=\'2015-01-01\')',
+                "pageSize": "1",
+                "pageNumber": "1",
+                "sortColumns": "END_DATE",
+                "sortTypes": "1",
+            },
+            timeout=config.REQUEST_TIMEOUT,
+        ).json()
+        r_new = session.get(
+            "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+            params={
+                "reportName": "RPT_F10_EH_EQUITY",
+                "columns": "END_DATE,TOTAL_SHARES",
+                "filter": f'(SECUCODE="{secucode}")',
+                "pageSize": "1",
+                "pageNumber": "1",
+                "sortColumns": "END_DATE",
+                "sortTypes": "-1",
+            },
+            timeout=config.REQUEST_TIMEOUT,
+        ).json()
+        d_old = ((r_old.get("result") or {}).get("data")) or []
+        d_new = ((r_new.get("result") or {}).get("data")) or []
+        if d_old and d_new:
+            dt_old_str = str(d_old[0].get("END_DATE") or "")[:10]
+            sh_old = _safe_float(d_old[0].get("TOTAL_SHARES"))
+            sh_new = _safe_float(d_new[0].get("TOTAL_SHARES"))
+            if sh_old and sh_new and sh_old > 0 and len(dt_old_str) == 10 and int(dt_old_str[:4]) <= as_of.year - 6:
+                ev_list = div_events
+                if ev_list is None:
+                    try:
+                        dr_rows = _fetch_datacenter(
+                            session,
+                            "RPT_SHAREBONUS_DET",
+                            f'(SECURITY_CODE="{code}")',
+                            page_size=40,
+                            sort_col="EX_DIVIDEND_DATE",
+                        )
+                        ev_list = []
+                        for dr in dr_rows:
+                            ex_d = str(dr.get("EX_DIVIDEND_DATE") or "")[:10]
+                            sr = ((_safe_float(dr.get("BONUS_RATIO"), 0.0) or 0.0) + (_safe_float(dr.get("IT_RATIO"), 0.0) or 0.0)) / 10.0
+                            if ex_d and sr > 0 and ex_d <= as_of.strftime("%Y-%m-%d"):
+                                ev_list.append({"ex_date": ex_d, "split_ratio": sr})
+                    except Exception:
+                        ev_list = []
+                split_mult = 1.0
+                for ev in ev_list:
+                    if ev.get("ex_date", "") > dt_old_str and (ev.get("split_ratio") or 0) > 0:
+                        split_mult *= (1.0 + ev["split_ratio"])
+                adj_old = sh_old * split_mult
+                if adj_old > 0:
+                    chg = (sh_new - adj_old) / adj_old * 100.0
+                    if -80.0 <= chg <= 250.0:
+                        shares_chg_10y_pct = round(chg, 1)
+    except Exception:
+        pass
+
+    # Cumulative cancelled shares (10Y + YTD) as % of pre-cancellation share base
+    cur_shares_wan = (market_cap / price / 1e4) if (market_cap > 0 and price > 0) else 0.0
+    tot_cancel_wan = sh_10y_tot + ytd_extra_sh
+    cancel_pct_10y = (
+        round(tot_cancel_wan / (cur_shares_wan + tot_cancel_wan) * 100.0, 2)
+        if cur_shares_wan > 0 and tot_cancel_wan > 0
+        else 0.0
+    )
+
+    return {
+        "buyback_10y": buyback_10y,
+        "ttm_buyback_amt": round(ttm_amt, 2),
+        "ttm_buyback_shares": round(ttm_sh, 1),
+        "buyback_10y_amt_total": round(amt_10y_tot + ytd_extra_amt, 2),
+        "buyback_10y_shares_total": round(sh_10y_tot + ytd_extra_sh, 1),
+        "buyback_years_10y": bb_years_10y,
+        "shares_chg_10y_pct": shares_chg_10y_pct,
+        "cancel_pct_10y": cancel_pct_10y,
+        "buyback_10y_other_amt": round(other_10y_amt, 2),
+        "buyback_10y_basis": "仅计入注销减资用途（已剔除股权激励/员工持股回购）",
+    }
 
 
 def _fetch_datacenter(session: requests.Session, report_name: str, filt: str, page_size: int = 12, sort_col: str = "REPORT_DATE") -> list[dict[str, Any]]:
@@ -607,8 +818,11 @@ def fetch_ashare_deep_detail(session: requests.Session, base: dict[str, Any], as
     fcf_positive_years = sum(1 for f in fcf_3y_list[-3:] if f > 0)
     dilution_ratio = round(equity_issuance_rmb / base["market_cap"] * 100.0, 2) if (equity_issuance_rmb > 0 and base["market_cap"] > 0) else 0.0
 
+    bb10 = fetch_ashare_buyback_10y(session, code, base["market_cap"], base["price"], as_of, div_events=div_events)
+
     return {
         **base,
+        **bb10,
         "is_financial": fin_flag,
         "is_cyclical": is_cyclical_industry(base["industry"]),
         "report_date": str(latest_any.get("REPORT_DATE") or "")[:10],
