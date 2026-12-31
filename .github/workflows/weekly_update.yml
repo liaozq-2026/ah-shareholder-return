@@ -27,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run weekly A-share & HK shareholder return pipeline
+      - name: Run weekly A-share, HK & US shareholder return pipeline
         run: python run_weekly.py
 
       - name: Verify generated dashboard and briefing exist

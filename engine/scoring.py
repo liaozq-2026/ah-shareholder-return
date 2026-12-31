@@ -156,7 +156,13 @@ def _score_dividend_history(stock: dict[str, Any]) -> float:
     if payout is not None and payout > 95.0:
         cagr_pts = _clamp(cagr_pts - min(25.0, (payout - 95.0) * 0.6))
 
-    return round(_clamp(0.35 * yr_pts + 0.35 * stab_pts + 0.30 * cagr_pts), 1)
+    base = _clamp(0.35 * yr_pts + 0.35 * stab_pts + 0.30 * cagr_pts)
+    # US stocks frequently return cash via tax-free net share buybacks instead of dividends (e.g. AZO, ORLY, BRK.B)
+    bb_y = stock.get("buyback_yield_ttm") or 0.0
+    if stock.get("market") == "US" and bb_y >= 1.5 and yrs < 4:
+        bb_floor = _interp(bb_y, [(1.5, 55), (3.0, 72), (5.0, 84)], default=55.0)
+        base = max(base, bb_floor)
+    return round(base, 1)
 
 
 def _score_growth_ceiling(stock: dict[str, Any]) -> tuple[float, str]:
@@ -303,10 +309,14 @@ def score_stock(stock: dict[str, Any], macro: dict[str, Any]) -> dict[str, Any]:
             "quadrant": quadrant,
         }
 
-    # Hong Kong stock: compute full scores under BOTH HK Account (香港账户) and Stock Connect (港股通)
-    hk_anchor = round(0.5 * macro["cn_10y_double"] + 0.5 * macro["us_10y_yield"], 2)
-    ret_hk = _score_return_quality(stock, stock["shareholder_return_hk_regular"], hk_anchor)
-    ret_sc = _score_return_quality(stock, stock["shareholder_return_sc_regular"], hk_anchor)
+    # HK & US stocks: compute full scores under BOTH primary tax channel (HK Account / US W-8BEN 10%)
+    # and secondary tax channel (Stock Connect / US Standard 30%)
+    if market == "US":
+        dual_anchor = round(macro["us_10y_yield"], 2)
+    else:
+        dual_anchor = round(0.5 * macro["cn_10y_double"] + 0.5 * macro["us_10y_yield"], 2)
+    ret_hk = _score_return_quality(stock, stock["shareholder_return_hk_regular"], dual_anchor)
+    ret_sc = _score_return_quality(stock, stock["shareholder_return_sc_regular"], dual_anchor)
 
     sub_hk = {
         "return_quality": ret_hk,
@@ -348,10 +358,12 @@ def score_and_rank_datasets(
     ashare_raw: dict[str, Any],
     hk_raw: dict[str, Any],
     macro: dict[str, Any],
+    us_raw: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Score all candidates and assemble Top 50 rankings for A-shares and HK stocks."""
+    """Score all candidates and assemble Top 50 rankings for A-shares, HK stocks, and US stocks."""
     a_scored = [score_stock(s, macro) for s in ashare_raw["candidates"]]
     hk_scored = [score_stock(s, macro) for s in hk_raw["candidates"]]
+    us_scored = [score_stock(s, macro) for s in (us_raw or {}).get("candidates", [])]
 
     # A-share List 1: Qualified (> 2x 10Y CGB regular or total) ranked by Composite Score Top 50
     a_qualified = [s for s in a_scored if s["beats_2x_cgb"]]
@@ -371,6 +383,7 @@ def score_and_rank_datasets(
     # Store full deep-analyzed pools so frontend market-cap filters (>=300亿/1000亿) and full-pool search never miss blue chips
     a_pool_map: dict[str, dict[str, Any]] = {s["code"]: s for s in a_scored}
     hk_pool_map: dict[str, dict[str, Any]] = {s["code"]: s for s in hk_scored}
+    us_pool_map: dict[str, dict[str, Any]] = {s["code"]: s for s in us_scored}
 
     # Full HK Main Board Top 50 (evaluated under HK Local Account after-tax, since non-SC stocks require HK broker)
     hk_all_score_top50 = sorted(hk_scored, key=lambda x: (x["score_hk"], x["shareholder_return_hk"]), reverse=True)[: config.HK_TOP_N]
@@ -382,6 +395,15 @@ def score_and_rank_datasets(
     hk_score_top50_sc = sorted(hk_sc_scored, key=lambda x: (x["score_sc"], x["shareholder_return_sc"]), reverse=True)[: config.HK_TOP_N]
     hk_yield_top50_hk = sorted(hk_sc_scored, key=lambda x: (x["shareholder_return_hk"], x["score_hk"]), reverse=True)[: config.HK_TOP_N]
     hk_yield_top50_sc = sorted(hk_sc_scored, key=lambda x: (x["shareholder_return_sc"], x["score_sc"]), reverse=True)[: config.HK_TOP_N]
+
+    # US Stocks Top 50 (Score Top 50 requires meaningful >=3% pretax shareholder return floor; Yield Top 50 is unfiltered)
+    us_qualified = [s for s in us_scored if s.get("beats_2x_cgb", True)]
+    if len(us_qualified) < config.US_TOP_N:
+        us_qualified = us_scored
+    us_score_top50_cn = sorted(us_qualified, key=lambda x: (x["score_hk"], x["shareholder_return_hk"]), reverse=True)[: config.US_TOP_N]
+    us_score_top50_std = sorted(us_qualified, key=lambda x: (x["score_sc"], x["shareholder_return_sc"]), reverse=True)[: config.US_TOP_N]
+    us_yield_top50_cn = sorted(us_scored, key=lambda x: (x["shareholder_return_hk"], x["score_hk"]), reverse=True)[: config.US_TOP_N]
+    us_yield_top50_std = sorted(us_scored, key=lambda x: (x["shareholder_return_sc"], x["score_sc"]), reverse=True)[: config.US_TOP_N]
 
     # Assign initial ranks
     for idx, s in enumerate(a_qualified_top50, 1):
@@ -400,6 +422,10 @@ def score_and_rank_datasets(
         s["rank_yield_hk"] = idx
     for idx, s in enumerate(hk_yield_top50_sc, 1):
         s["rank_yield_sc"] = idx
+    for idx, s in enumerate(us_score_top50_cn, 1):
+        s["rank_us_score_cn"] = idx
+    for idx, s in enumerate(us_yield_top50_cn, 1):
+        s["rank_us_yield_cn"] = idx
 
     return {
         "macro": {
@@ -422,9 +448,16 @@ def score_and_rank_datasets(
             "hk_s_grade_sc": sum(1 for x in hk_score_top50_sc if x["grade_sc"] == "S"),
             "hk_avg_return_hk_top50": round(sum(x["shareholder_return_hk"] for x in hk_score_top50_hk) / max(1, len(hk_score_top50_hk)), 2),
             "hk_avg_return_sc_top50": round(sum(x["shareholder_return_sc"] for x in hk_score_top50_sc) / max(1, len(hk_score_top50_sc)), 2),
+            "us_universe": (us_raw or {}).get("universe_count", 0),
+            "us_deep_analyzed": (us_raw or {}).get("deep_analyzed_count", 0),
+            "us_s_grade_cn": sum(1 for x in us_score_top50_cn if x["grade_hk"] == "S"),
+            "us_s_grade_std": sum(1 for x in us_score_top50_std if x["grade_sc"] == "S"),
+            "us_avg_return_cn_top50": round(sum(x["shareholder_return_hk"] for x in us_score_top50_cn) / max(1, len(us_score_top50_cn)), 2),
+            "us_avg_return_std_top50": round(sum(x["shareholder_return_sc"] for x in us_score_top50_std) / max(1, len(us_score_top50_std)), 2),
         },
         "a_pool": list(a_pool_map.values()),
         "hk_pool": list(hk_pool_map.values()),
+        "us_pool": list(us_pool_map.values()),
         "top50_codes": {
             "a_qualified": [x["code"] for x in a_qualified_top50],
             "a_yield": [x["code"] for x in a_yield_top50],
@@ -434,5 +467,9 @@ def score_and_rank_datasets(
             "hk_score_sc": [x["code"] for x in hk_score_top50_sc],
             "hk_yield_hk": [x["code"] for x in hk_yield_top50_hk],
             "hk_yield_sc": [x["code"] for x in hk_yield_top50_sc],
+            "us_score_cn": [x["code"] for x in us_score_top50_cn],
+            "us_score_std": [x["code"] for x in us_score_top50_std],
+            "us_yield_cn": [x["code"] for x in us_yield_top50_cn],
+            "us_yield_std": [x["code"] for x in us_yield_top50_std],
         },
     }

@@ -128,15 +128,20 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
             "hk_all_score": {"entered": [], "dropped": [], "movers": []},
             "hk_score_hk": {"entered": [], "dropped": [], "movers": []},
             "hk_score_sc": {"entered": [], "dropped": [], "movers": []},
+            "us_score_cn": {"entered": [], "dropped": [], "movers": []},
         }
     else:
         prev_a_map = {x["code"]: x for x in prev_data.get("a_pool", [])}
         curr_a_map = {x["code"]: x for x in dataset.get("a_pool", [])}
         prev_hk_map = {x["code"]: x for x in prev_data.get("hk_pool", [])}
         curr_hk_map = {x["code"]: x for x in dataset.get("hk_pool", [])}
+        prev_us_map = {x["code"]: x for x in prev_data.get("us_pool", [])}
+        curr_us_map = {x["code"]: x for x in dataset.get("us_pool", [])}
 
         prev_hk_all_codes = prev_data.get("top50_codes", {}).get("hk_all_score") or prev_data.get("top50_codes", {}).get("hk_score_hk", [])
         prev_hk_all_set = set(prev_hk_all_codes)
+        prev_us_codes = prev_data.get("top50_codes", {}).get("us_score_cn", [])
+        prev_us_set = set(prev_us_codes)
 
         # Annotate per-stock week-over-week deltas directly onto pool records
         for c, s in curr_a_map.items():
@@ -155,6 +160,14 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
                 s["wow_new_entry"] = c not in prev_hk_all_set
             else:
                 s["wow_new_entry"] = True
+        for c, s in curr_us_map.items():
+            if c in prev_us_map:
+                old = prev_us_map[c]
+                s["wow_price_pct"] = round((s["price"] - old["price"]) / old["price"] * 100.0, 2) if old.get("price") else None
+                s["wow_score_delta"] = round(s["score_hk"] - old.get("score_hk", s["score_hk"]), 1)
+                s["wow_new_entry"] = c not in prev_us_set
+            else:
+                s["wow_new_entry"] = bool(prev_us_codes)
 
         weekly_diff = {
             "has_previous": True,
@@ -179,6 +192,15 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
                 prev_data.get("top50_codes", {}).get("hk_score_sc", []),
                 dataset["top50_codes"]["hk_score_sc"],
                 prev_hk_map, curr_hk_map, "shareholder_return_sc", "score_sc",
+            ),
+            "us_score_cn": (
+                _diff_list(
+                    prev_us_codes,
+                    dataset["top50_codes"].get("us_score_cn", []),
+                    prev_us_map, curr_us_map, "shareholder_return_hk", "score_hk",
+                )
+                if prev_us_codes
+                else {"entered": [], "dropped": [], "movers": []}
             ),
         }
 

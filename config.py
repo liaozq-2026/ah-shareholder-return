@@ -30,6 +30,12 @@ HK_DEEP_CANDIDATES = 210                  # 港股通深度财务抓取候选数
 HK_DEEP_CANDIDATES_NON_SC = 110           # 非港股通主板深度财务抓取候选数量
 HK_TOP_N = 50
 
+US_MIN_MCAP_USD = 5_000_000_000           # 50 亿美元 (聚焦流动美股中大盘蓝筹)
+US_MIN_PRICE_USD = 2.0                    # 剔除低价股
+US_MIN_DOLLAR_VOL_USD = 5_000_000         # 日成交额 >= 500 万美元
+US_DEEP_CANDIDATES = 260                  # 深度财务抓取候选数量 (全市场高回报 + 大盘蓝筹高回报 + 强回购 + 头部大市值)
+US_TOP_N = 50
+
 # Macro fallback defaults (overridden live on every run)
 DEFAULT_CN_10Y_YIELD = 1.60               # %
 DEFAULT_US_10Y_YIELD = 4.50               # %
@@ -121,17 +127,45 @@ HK_TAX_RULES = {
     "hk_non_prc": (0.20, 0.00, "港股本地/境外非红筹"),
 }
 
+# US-listed stock dividend withholding tax by domicile (buybacks are 0% for foreign investors)
+# Tuple: (china_w8ben_div_tax, non_treaty_std_div_tax, label)
+US_COUNTRY_TAX_RULES = {
+    "United States": (0.10, 0.30, "美国本土(协定10%/标准30%)"),
+    "United Kingdom": (0.00, 0.00, "英国ADR(0%股息税)"),
+    "Hong Kong": (0.00, 0.00, "香港注册(0%股息税)"),
+    "Singapore": (0.00, 0.00, "新加坡注册(0%股息税)"),
+    "Cayman Islands": (0.00, 0.00, "开曼注册(0%股息税)"),
+    "Bermuda": (0.00, 0.00, "百慕大注册(0%股息税)"),
+    "Jersey": (0.00, 0.00, "泽西注册(0%股息税)"),
+    "China": (0.10, 0.10, "中概ADR(10%预扣税)"),
+    "Taiwan": (0.21, 0.21, "台湾ADR(21%预扣税)"),
+    "Canada": (0.15, 0.15, "加拿大(15%预扣税)"),
+    "Netherlands": (0.15, 0.15, "荷兰ADR(15%预扣税)"),
+    "Japan": (0.153, 0.153, "日本ADR(15.3%预扣税)"),
+    "Switzerland": (0.35, 0.35, "瑞士注册(35%预扣税)"),
+    "Ireland": (0.25, 0.25, "爱尔兰注册(25%预扣税)"),
+    "Germany": (0.264, 0.264, "德国ADR(26.4%预扣税)"),
+    "France": (0.25, 0.25, "法国ADR(25%预扣税)"),
+    "Denmark": (0.27, 0.27, "丹麦ADR(27%预扣税)"),
+    "South Korea": (0.22, 0.22, "韩国ADR(22%预扣税)"),
+    "Israel": (0.25, 0.25, "以色列(25%预扣税)"),
+    "Brazil": (0.15, 0.15, "巴西ADR(15%预扣税)"),
+    "Australia": (0.15, 0.15, "澳洲ADR(15%预扣税)"),
+}
+
 # Financial sector keywords (triggers dual-track Financial scoring model)
 FINANCIAL_INDUSTRY_KEYWORDS = (
     "银行", "保险", "证券", "多元金融", "其他金融", "金融服务",
-    "信托", "期货", "租赁", "资产管理", "Bank", "Insurance", "Financial",
+    "信托", "期货", "租赁", "资产管理", "投行", "消费金融", "资本市场",
+    "Bank", "Insurance", "Financial", "Finance", "Investment Bankers",
 )
 
 # Cyclical industry keywords (for cyclical peak warning)
 CYCLICAL_INDUSTRY_KEYWORDS = (
-    "煤炭", "航运", "港口", "海运", "石油", "石化", "有色", "钢铁",
-    "化工", "化肥", "采掘", "贵金属", "建材", "水泥", "造纸", "养殖",
-    "能源", "原材料", "金属", "矿业", "天然气",
+    "煤炭", "航运", "港口", "海运", "石油", "石化", "油气", "炼油",
+    "有色", "钢铁", "化工", "化肥", "采掘", "贵金属", "建材", "水泥",
+    "造纸", "养殖", "能源", "原材料", "金属", "矿业", "天然气",
+    "Energy", "Oil", "Mining", "Chemicals", "Steel",
 )
 
 # HTTP defaults

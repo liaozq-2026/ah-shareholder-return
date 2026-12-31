@@ -19,6 +19,7 @@ import config
 from fetchers.macro import fetch_macro_snapshot
 from fetchers.ashare import collect_ashare_dataset
 from fetchers.hkstock import collect_hk_dataset
+from fetchers.usstock import collect_us_dataset
 from engine.scoring import score_and_rank_datasets
 from engine.diff import compute_weekly_diff_and_save
 
@@ -31,13 +32,13 @@ logger = logging.getLogger("run_weekly")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run A-Share & HK Shareholder Return Weekly Pipeline")
+    parser = argparse.ArgumentParser(description="Run A-Share, HK & US Shareholder Return Weekly Pipeline")
     parser.add_argument("--skip-fetch", action="store_true", help="Re-render dashboard from existing data/latest.json")
     parser.add_argument("--skip-render", action="store_true", help="Only fetch, score, and save data/latest.json")
     args = parser.parse_args()
 
     t0 = time.time()
-    # Use Asia/Hong_Kong (UTC+8) date for A/H market alignment
+    # Use Asia/Hong_Kong (UTC+8) date for A/H/US market alignment
     hk_now = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
     run_date = hk_now.strftime("%Y-%m-%d")
 
@@ -49,7 +50,7 @@ def main() -> int:
         dataset = json.loads(latest_path.read_text(encoding="utf-8"))
         logger.info("Loaded existing dataset from %s (run_date=%s)", latest_path, dataset.get("run_date"))
     else:
-        logger.info("=== [1/4] Fetching macro benchmarks (10Y China/US bond yields & HKD FX) ===")
+        logger.info("=== [1/5] Fetching macro benchmarks (10Y China/US bond yields & HKD FX) ===")
         macro = fetch_macro_snapshot()
         logger.info(
             "Macro: CN 10Y=%.4f%% (2x=%.4f%%), US 10Y=%.4f%%, CNY/HKD=%.4f, USD/HKD=%.4f",
@@ -57,14 +58,17 @@ def main() -> int:
             macro["cny_to_hkd"], macro["usd_to_hkd"],
         )
 
-        logger.info("=== [2/4] Collecting A-share universe, TTM dividends, true-cancel buybacks & 5Y financials ===")
+        logger.info("=== [2/5] Collecting A-share universe, TTM dividends, true-cancel buybacks & 5Y financials ===")
         ashare_raw = collect_ashare_dataset(macro, as_of=hk_now)
 
-        logger.info("=== [3/4] Collecting full HK Main Board & Stock Connect universe, dual-tax returns, buybacks & 5Y financials ===")
+        logger.info("=== [3/5] Collecting full HK Main Board & Stock Connect universe, dual-tax returns, buybacks & 5Y financials ===")
         hk_raw = collect_hk_dataset(macro, as_of=hk_now)
 
-        logger.info("=== [4/4] Running dual-track scoring, risk flags & weekly diff ===")
-        dataset = score_and_rank_datasets(ashare_raw, hk_raw, macro)
+        logger.info("=== [4/5] Collecting US stocks (>=$5B NYSE/NASDAQ/AMEX), dual-tax returns, net buybacks & 5Y financials ===")
+        us_raw = collect_us_dataset(macro, as_of=hk_now)
+
+        logger.info("=== [5/5] Running dual-track scoring, risk flags & weekly diff ===")
+        dataset = score_and_rank_datasets(ashare_raw, hk_raw, macro, us_raw=us_raw)
         dataset["generated_at_hk"] = hk_now.strftime("%Y-%m-%d %H:%M HKT")
         dataset = compute_weekly_diff_and_save(dataset, run_date)
 
