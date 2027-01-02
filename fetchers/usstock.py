@@ -1492,7 +1492,7 @@ def fetch_us_deep_detail(
 
     bb10 = fetch_us_buyback_10y(
         session,
-        secucode,
+        item.get("secucode") or f"{em_code}.N",
         mcap,
         price,
         macro,

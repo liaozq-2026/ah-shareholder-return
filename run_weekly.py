@@ -67,6 +67,38 @@ def main() -> int:
         logger.info("=== [4/5] Collecting US stocks (>=$5B NYSE/NASDAQ/AMEX), dual-tax returns, net buybacks & 5Y financials ===")
         us_raw = collect_us_dataset(macro, as_of=hk_now)
 
+        # Safety fallback: never wipe an existing market pool if an upstream fetch fails completely
+        prev_path = config.DATA_DIR / "latest.json"
+        if prev_path.exists():
+            try:
+                prev_ds = json.loads(prev_path.read_text(encoding="utf-8"))
+                if not us_raw.get("candidates") and prev_ds.get("us_pool"):
+                    logger.warning("US fetch returned 0 candidates; carrying forward %d US stocks from %s", len(prev_ds["us_pool"]), prev_ds.get("run_date"))
+                    us_raw = {
+                        "universe_count": prev_ds.get("stats", {}).get("us_universe", len(prev_ds["us_pool"])),
+                        "deep_analyzed_count": len(prev_ds["us_pool"]),
+                        "candidates": prev_ds["us_pool"],
+                    }
+                if not hk_raw.get("candidates") and prev_ds.get("hk_pool"):
+                    logger.warning("HK fetch returned 0 candidates; carrying forward %d HK stocks from %s", len(prev_ds["hk_pool"]), prev_ds.get("run_date"))
+                    hk_raw = {
+                        "universe_count": prev_ds.get("stats", {}).get("hk_universe", len(prev_ds["hk_pool"])),
+                        "deep_analyzed_count": len(prev_ds["hk_pool"]),
+                        "all_universe_count": prev_ds.get("stats", {}).get("hk_all_universe", len(prev_ds["hk_pool"])),
+                        "all_deep_analyzed_count": len(prev_ds["hk_pool"]),
+                        "candidates": prev_ds["hk_pool"],
+                    }
+                if not ashare_raw.get("candidates") and prev_ds.get("a_pool"):
+                    logger.warning("A-share fetch returned 0 candidates; carrying forward %d A-share stocks from %s", len(prev_ds["a_pool"]), prev_ds.get("run_date"))
+                    ashare_raw = {
+                        "universe_count": prev_ds.get("stats", {}).get("a_universe", len(prev_ds["a_pool"])),
+                        "qualified_2x_cgb_count": prev_ds.get("stats", {}).get("a_qualified_2x_cgb", 0),
+                        "deep_analyzed_count": len(prev_ds["a_pool"]),
+                        "candidates": prev_ds["a_pool"],
+                    }
+            except Exception as exc:
+                logger.warning("Fallback snapshot check failed: %s", exc)
+
         logger.info("=== [5/5] Running dual-track scoring, risk flags & weekly diff ===")
         dataset = score_and_rank_datasets(ashare_raw, hk_raw, macro, us_raw=us_raw)
         dataset["generated_at_hk"] = hk_now.strftime("%Y-%m-%d %H:%M HKT")

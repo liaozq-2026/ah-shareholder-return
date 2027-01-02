@@ -21,6 +21,8 @@ def render_markdown_brief(dataset: dict[str, Any]) -> str:
     hk_all_top = [hk_map[c] for c in (dataset["top50_codes"].get("hk_all_score") or dataset["top50_codes"]["hk_score_hk"])[:15] if c in hk_map]
     hk_top_hk = [hk_map[c] for c in dataset["top50_codes"]["hk_score_hk"][:15] if c in hk_map]
     us_top_cn = [us_map[c] for c in dataset["top50_codes"].get("us_score_cn", [])[:15] if c in us_map]
+    a_soe_top = [a_map[c] for c in dataset["top50_codes"].get("a_soe", [])[:20] if c in a_map]
+    hk_soe_top = [hk_map[c] for c in dataset["top50_codes"].get("hk_soe_hk", [])[:20] if c in hk_map]
 
     hk_all_u = st.get("hk_all_universe", st["hk_universe"])
     hk_all_d = st.get("hk_all_deep_analyzed", st["hk_deep_analyzed"])
@@ -36,7 +38,7 @@ def render_markdown_brief(dataset: dict[str, Any]) -> str:
         f"- **中国 10 年期国债收益率**：`{m['cn_10y_yield']:.2f}%`（截至 {m['cn_10y_date']}）→ **A 股严选 2× 门槛：`{m['cn_10y_double']:.2f}%`**",
         f"- **美国 10 年期国债收益率**：`{m['us_10y_yield']:.2f}%`（截至 {m['us_10y_date']}）→ **美股定价锚：`{m['us_10y_yield']:.2f}%`** / **港股中/美混合锚：`{m['hk_blended_anchor']:.2f}%`**",
         f"- **参考汇率**：`1 CNY = {m['cny_to_hkd']:.4f} HKD`，`1 USD = {m['usd_to_hkd']:.4f} HKD`",
-        f"- **覆盖范围**：A 股活跃标的 `{st['a_universe']}` 只（超 2× 国债 `{st['a_qualified_2x_cgb']}` 只，深度体检 `{st['a_deep_analyzed']}` 只）；全部港股主板 `{hk_all_u}` 只（深度体检 `{hk_all_d}` 只，港股通 `{st['hk_universe']}` 只）；美股(≥$50亿) `{us_u}` 只（深度体检 `{us_d}` 只）",
+        f"- **覆盖范围**：A 股活跃标的 `{st['a_universe']}` 只（超 2× 国债 `{st['a_qualified_2x_cgb']}` 只，深度体检 `{st['a_deep_analyzed']}` 只，其中央企 `{st.get('a_soe_count', 0)}` 只）；全部港股主板 `{hk_all_u}` 只（深度体检 `{hk_all_d}` 只，港股通 `{st['hk_universe']}` 只，央企 `{st.get('hk_soe_count', 0)}` 只）；美股(≥$50亿) `{us_u}` 只（深度体检 `{us_d}` 只）",
         "",
         "## 二、A 股达标严选 Top 15（完整 Top 50 见交互看板）",
         "| 排名 | 代码 | 名称 | 性质 | 大股东持股 | 行业 | 评级/总分 | TTM股东回报 (股息+注销回购) | 分红率 | FCF覆盖 | 有息负债率 | 10年派息 | 象限标签 |",
@@ -103,8 +105,46 @@ def render_markdown_brief(dataset: dict[str, Any]) -> str:
                 f"{s['shareholder_return_sc']:.2f}% | {s['buyback_yield_ttm']:.2f}% | {pr_str} | {s.get('div_years_paid_10y', s['div_years_paid'])}/10年 |"
             )
 
+    if a_soe_top or hk_soe_top:
+        lines += ["", "## 六、A股与港股央企股东回报 Top 20"]
+    if a_soe_top:
+        lines += [
+            "",
+            "### 6.1 A 股央企股东回报 Top 20（按 TTM 股东回报排序）",
+            "| 排名 | 代码 | 名称 | 实际控制人 | 大股东持股 | 行业 | TTM股东回报 (股息+注销回购) | 评级/总分 | 分红率 | FCF覆盖 | 10年派息 |",
+            "| :---: | :--- | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |",
+        ]
+        for i, s in enumerate(a_soe_top, 1):
+            fcf_str = f"{s['fcf_coverage']:.2f}x" if s.get("fcf_coverage") is not None else ("金融分轨" if s["is_financial"] else "-")
+            pr_str = f"{s['payout_ratio']:.1f}%" if s.get("payout_ratio") is not None else ("亏损分红" if s.get("div_yield_ttm", 0) > 0 else "-")
+            hp_str = f"{s['top_holder_pct']:.1f}%" if s.get("top_holder_pct") is not None else "-"
+            ctrl_str = s.get("actual_controller") or "-"
+            lines.append(
+                f"| {i} | `{s['code']}` | {s['name']} | {ctrl_str} | {hp_str} | {s['industry']} | "
+                f"**{s['shareholder_return_ttm']:.2f}%** ({s['div_yield_ttm']:.2f}%+{s['buyback_yield_ttm']:.2f}%) | "
+                f"**{s['grade']} ({s['score']})** | {pr_str} | {fcf_str} | {s.get('div_years_paid_10y', s['div_years_paid'])}/10年 |"
+            )
+    if hk_soe_top:
+        lines += [
+            "",
+            "### 6.2 港股央企股东回报 Top 20（按香港账户税后 TTM 股东回报排序，含港股通对照）",
+            "| 排名 | 代码 | 名称 | 港股通 | 实际控制人 | 大股东持股 | 香港账户回报 | 港股通回报 | 净回购率 | 评级/总分 | 分红率 | 10年派息 |",
+            "| :---: | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+        for i, s in enumerate(hk_soe_top, 1):
+            pr_str = f"{s['payout_ratio']:.1f}%" if s.get("payout_ratio") is not None else ("亏损分红" if s.get("div_yield_ttm", 0) > 0 else "-")
+            hp_str = f"{s['top_holder_pct']:.1f}%" if s.get("top_holder_pct") is not None else "-"
+            ctrl_str = s.get("actual_controller") or "-"
+            sc_str = "是" if s.get("is_stock_connect", True) else "非港股通"
+            sc_ret = f"{s['shareholder_return_sc']:.2f}%" if s.get("is_stock_connect", True) else "-"
+            lines.append(
+                f"| {i} | `{s['code']}.HK` | {s['name']} | {sc_str} | {ctrl_str} | {hp_str} | "
+                f"**{s['shareholder_return_hk']:.2f}%** | {sc_ret} | {s['buyback_yield_ttm']:.2f}% | "
+                f"**{s['grade_hk']} ({s['score_hk']})** | {pr_str} | {s.get('div_years_paid_10y', s['div_years_paid'])}/10年 |"
+            )
+
     diff = dataset.get("weekly_diff", {})
-    lines += ["", "## 六、周度变动雷达"]
+    lines += ["", "## 七、周度变动雷达"]
     if not diff.get("has_previous"):
         lines.append(f"- {diff.get('note', '首次建库快照')}")
     else:
@@ -117,6 +157,8 @@ def render_markdown_brief(dataset: dict[str, Any]) -> str:
         hk_ent = diff["hk_score_hk"]["entered"]
         hk_drp = diff["hk_score_hk"]["dropped"]
         us_diff = diff.get("us_score_cn") or {"entered": [], "dropped": []}
+        a_soe_diff = diff.get("a_soe") or {"entered": [], "dropped": []}
+        hk_soe_diff = diff.get("hk_soe_hk") or {"entered": [], "dropped": []}
         lines.append(f"- **A 股严选 Top 50**：新进 `{len(a_ent)}` 只，调出 `{len(a_drp)}` 只")
         for x in a_ent[:5]:
             lines.append(f"  - 新进：`{x['code']}` {x['name']}（{x['score']}分 / 回报{x['yield']:.2f}%）— {x['reason']}")
@@ -130,6 +172,14 @@ def render_markdown_brief(dataset: dict[str, Any]) -> str:
             lines.append(f"- **美股 Top 50（W-8BEN）**：新进 `{len(us_diff['entered'])}` 只，调出 `{len(us_diff['dropped'])}` 只")
             for x in us_diff["entered"][:5]:
                 lines.append(f"  - 新进：`{x['code']}` {x['name']}（{x['score']}分 / 回报{x['yield']:.2f}%）— {x['reason']}")
+        if a_soe_diff["entered"] or a_soe_diff["dropped"]:
+            lines.append(f"- **A 股央企 Top 20**：新进 `{len(a_soe_diff['entered'])}` 只，调出 `{len(a_soe_diff['dropped'])}` 只")
+            for x in a_soe_diff["entered"][:5]:
+                lines.append(f"  - 新进：`{x['code']}` {x['name']}（回报{x['yield']:.2f}% / {x['score']}分）— {x['reason']}")
+        if hk_soe_diff["entered"] or hk_soe_diff["dropped"]:
+            lines.append(f"- **港股央企 Top 20（香港账户）**：新进 `{len(hk_soe_diff['entered'])}` 只，调出 `{len(hk_soe_diff['dropped'])}` 只")
+            for x in hk_soe_diff["entered"][:5]:
+                lines.append(f"  - 新进：`{x['code']}.HK` {x['name']}（回报{x['yield']:.2f}% / {x['score']}分）— {x['reason']}")
 
     return "\n".join(lines) + "\n"
 
@@ -335,15 +385,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </header>
 
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-      <nav id="main-tabs" class="inline-flex items-center gap-1 p-1 bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-x-auto no-scrollbar max-w-full"></nav>
+      <nav id="main-tabs" class="inline-flex flex-wrap items-center gap-1 p-1 bg-[var(--card)] border border-[var(--border)] rounded-xl max-w-full"></nav>
     </div>
 
     <section id="controls-bar" class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4 space-y-3">
-      <div class="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-2">
           <span class="text-xs font-semibold text-[var(--muted-foreground)]">打分风格</span>
           <div id="preset-buttons" class="inline-flex flex-wrap gap-1.5"></div>
-          <span id="preset-desc" class="text-xs text-[var(--muted-foreground)] hidden md:inline pl-1"></span>
+          <span id="preset-desc" class="text-xs text-[var(--muted-foreground)] hidden 2xl:inline pl-1"></span>
+        </div>
+        <div id="soe-rank-wrap" class="hidden flex flex-wrap items-center gap-2">
+          <span class="text-xs font-semibold text-[var(--muted-foreground)]">央企排榜</span>
+          <div id="soe-rank-buttons" class="inline-flex flex-wrap gap-1.5"></div>
         </div>
         <div id="hk-channel-wrap" class="hidden flex flex-wrap items-center gap-2">
           <span id="tax-channel-title" class="text-xs font-semibold text-[var(--muted-foreground)]">港股税务</span>
@@ -492,7 +546,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const A_POOL = unpack(RAW.a, 'A');
     const HK_POOL = unpack(RAW.hk, 'HK');
     const US_POOL = unpack(RAW.us || [], 'US');
-    const state = { tab: 'a_qualified', preset: 'balanced', hkChannel: 'hk', usChannel: 'cn', search: '', ownership: 'ALL', mcap: 0, grade: 'ALL', quadrant: 'ALL', sector: 'ALL', cleanOnly: false, nonScOnly: false, sortBy: 'default', sortAsc: false };
+    const state = { tab: 'a_qualified', preset: 'balanced', hkChannel: 'hk', usChannel: 'cn', soeRank: 'yield', search: '', ownership: 'ALL', mcap: 0, grade: 'ALL', quadrant: 'ALL', sector: 'ALL', cleanOnly: false, nonScOnly: false, sortBy: 'default', sortAsc: false };
 
     const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const HK_CHANNELS = [
@@ -505,8 +559,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       { id: 'std', label: '标准/港户 (30%)', note: '非协定/香港居民：美股本土股息 30% · 净缩股回购 0%' },
       { id: 'pretax', label: '税前口径', note: '未扣红利税 (0%)' },
     ];
+    const SOE_RANKS = [
+      { id: 'yield', label: '按股东回报 Top 20', note: '按近365天 TTM 总股东回报率排序（同回报按综合得分）' },
+      { id: 'score', label: '按综合打分 Top 20', note: '按当前风格五维综合打分排序（同分按 TTM 回报）' },
+    ];
     const chObj = () => HK_CHANNELS.find(c => c.id === state.hkChannel) || HK_CHANNELS[0];
     const usChObj = () => US_CHANNELS.find(c => c.id === state.usChannel) || US_CHANNELS[0];
+    const soeRankObj = () => SOE_RANKS.find(r => r.id === state.soeRank) || SOE_RANKS[0];
     const shortTax = s => {
       if (s.market === 'US') {
         if (s.hk_tax === 0 && s.sc_tax === 0) return '零税 0%';
@@ -531,6 +590,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       { id: 'hk_yield', label: '港股通 · 纯回报 Top 50', desc: () => `港股通标的按「${chObj().label}」近365天 TTM 总股东回报率排前 50，附 FCF/负债/分红率与 10年+TTM 派息` },
       { id: 'us_score', label: '美股 · 综合打分 Top 50', desc: () => `美股全市场 (≥$50亿，税前总回报≥3%，锚定 10Y美债 ${RAW.macro.us_10y_yield.toFixed(2)}%) 按「${usChObj().label}」与「${PRESETS[state.preset].label}」得分取前 50` },
       { id: 'us_yield', label: '美股 · 纯回报 Top 50', desc: () => `美股全市场 (≥$50亿) 按「${usChObj().label}」近365天 TTM 总股东回报率（股息 + 扣SBC真实净缩股）排前 50` },
+      { id: 'a_soe', label: 'A股 · 央企回报 Top 20', desc: () => `A股央企专榜（国务院国资委/财政部/汇金等直属央企），${state.soeRank === 'score' ? `按「${PRESETS[state.preset].label}」得分取前 20` : '按 TTM 股东回报率（股息 + 真注销回购）排前 20'}，附百分制体检与红灯排雷` },
+      { id: 'hk_soe', label: '港股 · 央企回报 Top 20', desc: () => `港股央企专榜（${state.hkChannel === 'sc' ? '港股通央企' : '含非港股通主板央企'}），按「${chObj().label}」${state.soeRank === 'score' ? `与「${PRESETS[state.preset].label}」得分取前 20` : '近365天 TTM 总股东回报率排前 20'}` },
       { id: 'radar', label: '周度雷达 & 方法论', desc: () => '周度进出榜归因、企业性质与四象限分布、双轨评分与港美股红利税规则透明说明' },
     ];
 
@@ -611,24 +672,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function renderTabs() {
-      document.getElementById('main-tabs').innerHTML = TABS.map(t => `<button data-tab="${t.id}" class="text-xs font-semibold px-3.5 py-2 rounded-lg whitespace-nowrap cursor-pointer transition ${state.tab === t.id ? 'tab-active' : 'tab-inactive'}">${t.label}</button>`).join('');
+      document.getElementById('main-tabs').innerHTML = TABS.map(t => `<button data-tab="${t.id}" class="text-xs font-semibold px-3 py-1.5 rounded-lg whitespace-nowrap cursor-pointer transition ${state.tab === t.id ? 'tab-active' : 'tab-inactive'}">${t.label}</button>`).join('');
       document.querySelectorAll('#main-tabs button').forEach(b => b.onclick = () => { state.tab = b.dataset.tab; state.sortBy = 'default'; renderAll(); });
     }
 
     function renderControls() {
-      const isRadar = state.tab === 'radar', isHK = state.tab.startsWith('hk_'), isHKAll = state.tab.startsWith('hk_all_'), isUS = state.tab.startsWith('us_');
+      const isRadar = state.tab === 'radar', isHK = state.tab.startsWith('hk_'), isHKAll = state.tab.startsWith('hk_all_'), isUS = state.tab.startsWith('us_'), isSOE = state.tab === 'a_soe' || state.tab === 'hk_soe';
+      const allowNonSc = isHKAll || (state.tab === 'hk_soe' && state.hkChannel !== 'sc');
       if (isHKAll && state.hkChannel === 'sc') state.hkChannel = 'hk';
-      if (!isHKAll && state.nonScOnly) { state.nonScOnly = false; document.getElementById('filter-non-sc').checked = false; }
+      if (!allowNonSc && state.nonScOnly) { state.nonScOnly = false; document.getElementById('filter-non-sc').checked = false; }
 
       document.getElementById('controls-bar').classList.toggle('hidden', isRadar);
       document.getElementById('table-panel').classList.toggle('hidden', isRadar);
       document.getElementById('radar-panel').classList.toggle('hidden', !isRadar);
+      document.getElementById('soe-rank-wrap').classList.toggle('hidden', !isSOE);
       document.getElementById('hk-channel-wrap').classList.toggle('hidden', !(isHK || isUS));
-      document.getElementById('filter-non-sc-wrap').classList.toggle('hidden', !isHKAll);
+      document.getElementById('filter-ownership').classList.toggle('hidden', isSOE);
+      document.getElementById('filter-non-sc-wrap').classList.toggle('hidden', !allowNonSc);
+      document.getElementById('btn-export').textContent = isSOE ? '导出 Top 20 CSV' : '导出 Top 50 CSV';
 
       const mcapOpts = document.querySelectorAll('#filter-mcap option');
       if (mcapOpts.length >= 4) {
-        mcapOpts[0].textContent = isUS ? '市值：全部 (≥$50亿)' : (isHKAll ? '市值：全部 (≥30亿港)' : '市值：全部 (≥50亿)');
+        mcapOpts[0].textContent = isUS ? '市值：全部 (≥$50亿)' : (allowNonSc ? '市值：全部 (≥30亿港)' : '市值：全部 (≥50亿)');
         mcapOpts[1].textContent = isUS ? '市值：百亿美元 (≥$100亿)' : '市值：百亿以上 (≥100亿)';
         mcapOpts[2].textContent = isUS ? '市值：中大盘 (≥$300亿)' : '市值：中大盘 (≥300亿)';
         mcapOpts[3].textContent = isUS ? '市值：千亿美元 (≥$1000亿)' : '市值：千亿蓝筹 (≥1000亿)';
@@ -638,13 +703,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('preset-desc').textContent = PRESETS[state.preset].desc;
       document.querySelectorAll('#preset-buttons button').forEach(b => b.onclick = () => { state.preset = b.dataset.preset; renderAll(); });
 
+      if (isSOE) {
+        document.getElementById('soe-rank-buttons').innerHTML = SOE_RANKS.map(r => `<button data-sr="${r.id}" title="${r.note}" class="text-xs px-2.5 py-1.5 rounded-lg cursor-pointer font-medium transition ${state.soeRank === r.id ? 'seg-active' : 'seg-inactive'}">${r.label}</button>`).join('');
+        document.querySelectorAll('#soe-rank-buttons button').forEach(b => b.onclick = () => { state.soeRank = b.dataset.sr; state.sortBy = 'default'; renderAll(); });
+      }
+
       if (isHK) {
         document.getElementById('tax-channel-title').textContent = '港股税务';
         const availCh = isHKAll ? HK_CHANNELS.filter(c => c.id !== 'sc') : HK_CHANNELS;
         document.getElementById('hk-channel-buttons').innerHTML = availCh.map(c => `<button data-ch="${c.id}" title="${c.note}" class="text-xs px-2.5 py-1.5 rounded-lg cursor-pointer font-medium transition ${state.hkChannel === c.id ? 'seg-active' : 'seg-inactive'}">${c.label}</button>`).join('');
         document.getElementById('hk-channel-note').textContent = isHKAll
           ? (state.hkChannel === 'pretax' ? '全部港股主板(≥30亿港) · 未扣红利税' : '全部港股主板(≥30亿港) · 非港股通仅支持香港账户')
-          : chObj().note;
+          : (state.tab === 'hk_soe'
+              ? (state.hkChannel === 'sc' ? '仅港股通央企 · ' + chObj().note : '全部港股央企(含非港股通) · ' + chObj().note)
+              : chObj().note);
         document.querySelectorAll('#hk-channel-buttons button').forEach(b => b.onclick = () => { state.hkChannel = b.dataset.ch; renderAll(); });
       } else if (isUS) {
         document.getElementById('tax-channel-title').textContent = '美股税务';
@@ -656,25 +728,37 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function updateFilterChrome() {
+      const isSOE = state.tab === 'a_soe' || state.tab === 'hk_soe';
       const hasSearch = !!state.search.trim();
-      const hasAny = hasSearch || state.ownership !== 'ALL' || state.mcap > 0 || state.grade !== 'ALL' || state.quadrant !== 'ALL' || state.sector !== 'ALL' || state.cleanOnly || state.nonScOnly || state.sortBy !== 'default';
+      const hasAny = hasSearch || (!isSOE && state.ownership !== 'ALL') || state.mcap > 0 || state.grade !== 'ALL' || state.quadrant !== 'ALL' || state.sector !== 'ALL' || state.cleanOnly || state.nonScOnly || state.sortBy !== 'default';
       document.getElementById('btn-clear-search').classList.toggle('hidden', !hasSearch);
       document.getElementById('btn-reset-filters').classList.toggle('hidden', !hasAny);
     }
 
     function getRows() {
-      const isHK = state.tab.startsWith('hk_'), isHKAll = state.tab.startsWith('hk_all_'), isUS = state.tab.startsWith('us_');
-      const basePool = isUS ? US_POOL : (isHK ? (isHKAll ? HK_POOL : HK_POOL.filter(s => s.is_sc)) : A_POOL);
+      const isHK = state.tab.startsWith('hk_'), isHKAll = state.tab.startsWith('hk_all_'), isUS = state.tab.startsWith('us_'), isSOE = state.tab === 'a_soe' || state.tab === 'hk_soe';
+      const allowNonSc = isHKAll || (state.tab === 'hk_soe' && state.hkChannel !== 'sc');
+      const basePool = isUS
+        ? US_POOL
+        : (isHK
+            ? (isSOE
+                ? HK_POOL.filter(s => s.own_type === '央企' && (state.hkChannel !== 'sc' || s.is_sc))
+                : (isHKAll ? HK_POOL : HK_POOL.filter(s => s.is_sc)))
+            : (isSOE ? A_POOL.filter(s => s.own_type === '央企') : A_POOL));
       let items = basePool.map(s => ({ s, m: calcMetrics(s) }));
-      if (state.tab === 'a_qualified') { items = items.filter(x => x.s.beats_2x_cgb); items.sort((a, b) => (b.m.score - a.m.score) || (b.m.regR - a.m.regR)); }
+      if (isSOE) {
+        if (state.soeRank === 'score') items.sort((a, b) => (b.m.score - a.m.score) || (b.m.totalR - a.m.totalR));
+        else items.sort((a, b) => (b.m.totalR - a.m.totalR) || (b.m.score - a.m.score));
+      } else if (state.tab === 'a_qualified') { items = items.filter(x => x.s.beats_2x_cgb); items.sort((a, b) => (b.m.score - a.m.score) || (b.m.regR - a.m.regR)); }
       else if (state.tab === 'us_score') items.sort((a, b) => (Number(b.s.beats_2x_cgb) - Number(a.s.beats_2x_cgb)) || (b.m.score - a.m.score) || (b.m.totalR - a.m.totalR));
       else if (state.tab === 'a_yield' || state.tab === 'hk_all_yield' || state.tab === 'hk_yield' || state.tab === 'us_yield') items.sort((a, b) => (b.m.totalR - a.m.totalR) || (b.m.score - a.m.score));
       else items.sort((a, b) => (b.m.score - a.m.score) || (b.m.totalR - a.m.totalR));
 
       if (state.mcap > 0) items = items.filter(x => x.s.mcap_yi >= state.mcap);
 
+      const topN = isSOE ? 20 : 50;
       const fullRanked = items.map((x, i) => ({ ...x, rank: i + 1 }));
-      const top50 = fullRanked.slice(0, 50);
+      const top50 = fullRanked.slice(0, topN);
 
       const q = state.search.trim().toLowerCase();
       let out = q ? fullRanked.filter(x =>
@@ -689,34 +773,37 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         (isHK && ((q === '非港股通' && !x.s.is_sc) || (q === '港股通' && x.s.is_sc))) ||
         (isUS && q === 'adr' && !x.s.is_sc)
       ) : top50;
-      if (state.ownership === 'SOE') out = out.filter(x => x.s.own_type === '央企' || x.s.own_type === '地方国企');
-      else if (state.ownership !== 'ALL') out = out.filter(x => x.s.own_type === state.ownership);
+      if (!isSOE) {
+        if (state.ownership === 'SOE') out = out.filter(x => x.s.own_type === '央企' || x.s.own_type === '地方国企');
+        else if (state.ownership !== 'ALL') out = out.filter(x => x.s.own_type === state.ownership);
+      }
       if (state.grade !== 'ALL') out = out.filter(x => x.m.grade === state.grade);
       if (state.quadrant !== 'ALL') out = out.filter(x => x.s.quadrant === state.quadrant);
       if (state.sector === 'FIN') out = out.filter(x => x.s.is_financial);
       if (state.sector === 'NON_FIN') out = out.filter(x => !x.s.is_financial);
       if (state.cleanOnly) out = out.filter(x => !x.s.flags.length);
-      if (isHKAll && state.nonScOnly) out = out.filter(x => !x.s.is_sc);
+      if (allowNonSc && state.nonScOnly) out = out.filter(x => !x.s.is_sc);
 
       if (state.sortBy !== 'default') {
         const dir = state.sortAsc ? 1 : -1;
         const val = x => ({ holder: x.s.top_holder_pct ?? -1, score: x.m.score, return: x.m.totalR, payout: x.s.payout ?? x.s.payout_ttm ?? -1, fcf: x.s.fcf_cov ?? -99, debt: x.s.idebt ?? x.s.debt_asset ?? 999, growth: x.s.ttm_np_yoy ?? x.s.q_np_yoy ?? -999, cagr: x.s.dps_cagr ?? -99, roic: (x.s.is_financial ? x.s.roe : x.s.roic) ?? -99 }[state.sortBy] ?? x.rank);
         out = [...out].sort((a, b) => (val(a) - val(b)) * dir);
       }
-      return { top50, fullCount: fullRanked.length, isSearching: !!q, filtered: out };
+      return { top50, topN, fullCount: fullRanked.length, isSearching: !!q, filtered: out };
     }
 
     function renderTable() {
       if (state.tab === 'radar') return;
       updateFilterChrome();
-      const isHK = state.tab.startsWith('hk_'), isHKAll = state.tab.startsWith('hk_all_'), isUS = state.tab.startsWith('us_');
-      const tabObj = TABS.find(t => t.id === state.tab), { top50, fullCount, isSearching, filtered } = getRows();
+      const isHK = state.tab.startsWith('hk_'), isHKAll = state.tab.startsWith('hk_all_'), isUS = state.tab.startsWith('us_'), isSOE = state.tab === 'a_soe' || state.tab === 'hk_soe';
+      const allowNonSc = isHKAll || (state.tab === 'hk_soe' && state.hkChannel !== 'sc');
+      const tabObj = TABS.find(t => t.id === state.tab), { top50, topN, fullCount, isSearching, filtered } = getRows();
       const sC = top50.filter(x => x.m.grade === 'S').length, aC = top50.filter(x => x.m.grade === 'A').length;
       const avgY = top50.reduce((a, x) => a + x.m.totalR, 0) / Math.max(1, top50.length);
-      const nonScTag = isHKAll ? ` · 非港股通 <b class="text-[var(--warning)]">${top50.filter(x => !x.s.is_sc).length}</b> 家` : '';
+      const nonScTag = allowNonSc ? ` · 非港股通 <b class="text-[var(--warning)]">${top50.filter(x => !x.s.is_sc).length}</b> 家` : '';
       const mcapTag = state.mcap > 0 ? ` · 市值 ≥${isUS ? '$' : ''}${state.mcap}亿` : '';
       document.getElementById('tab-subtitle').innerHTML = `<span>${tabObj.desc()}${mcapTag}</span><span class="tabular-nums">Top ${top50.length} 统计：S级 <b class="text-[var(--success)]">${sC}</b> · A级 <b class="text-[var(--primary)]">${aC}</b>${nonScTag} · 均回报 <b class="text-[var(--foreground)]">${avgY.toFixed(2)}%</b> · 点击任意行看公司简介与完整体检卡</span>`;
-      document.getElementById('row-counter').textContent = isSearching ? `深度池命中 ${filtered.length} / ${fullCount}` : `显示 ${filtered.length} / ${top50.length} · 池共 ${fullCount} 家`;
+      document.getElementById('row-counter').textContent = isSearching ? `${isSOE ? '央企池' : '深度池'}命中 ${filtered.length} / ${fullCount}` : `显示 ${filtered.length} / ${top50.length} · ${isSOE ? '央企池共' : '池共'} ${fullCount} 家`;
 
       const retColLabel = isUS ? `TTM 回报 (${usChObj().label})` : (isHK ? `TTM 回报 (${chObj().label})` : 'TTM 股东回报');
       const sth = (k, l, align = 'left') => `<th data-sort="${k}" class="py-2.5 px-2.5 font-semibold cursor-pointer select-none hover:text-[var(--foreground)] whitespace-nowrap ${align === 'right' ? 'text-right' : ''}">${l}${state.sortBy === k ? (state.sortAsc ? ' ▲' : ' ▼') : ''}</th>`;
@@ -744,7 +831,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       tbody.innerHTML = filtered.map(({ s, m, rank }, idx) => {
         const badges = [
-          rank > 50 ? '<span class="px-1.5 py-0.5 rounded pill-muted">51+</span>' : '',
+          rank > topN ? `<span class="px-1.5 py-0.5 rounded pill-muted">${topN + 1}+</span>` : '',
           isHK && !s.is_sc ? '<span class="px-1.5 py-0.5 rounded own-foreign font-medium" title="非港股通标的，需通过香港本地账户交易">非港股通</span>' : '',
           isUS && !s.is_sc ? '<span class="px-1.5 py-0.5 rounded own-foreign font-medium" title="美国存托凭证 (ADR)">ADR</span>' : '',
           s.is_financial ? '<span class="px-1.5 py-0.5 rounded pill-info">金融</span>' : '',
@@ -1067,7 +1154,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         : `<div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3 text-xs"><div class="text-sm font-semibold">${t}（对比 ${diff.previous_date}）</div><div class="grid md:grid-cols-2 gap-4"><div><div class="font-semibold text-[var(--success)] mb-1.5">新进榜 (${obj.entered.length})</div>${obj.entered.map(x => `<div class="py-1.5 border-b border-[var(--border)]"><b>${x.name} (${x.code})</b> · ${x.score}分 · ${x.yield.toFixed(2)}%<div class="text-[var(--muted-foreground)] mt-0.5">${x.reason}</div></div>`).join('') || '无'}</div><div><div class="font-semibold text-[var(--error)] mb-1.5">调出榜 (${obj.dropped.length})</div>${obj.dropped.map(x => `<div class="py-1.5 border-b border-[var(--border)]"><b>${x.name} (${x.code})</b> · 原${x.prev_score}分<div class="text-[var(--muted-foreground)] mt-0.5">${x.reason}</div></div>`).join('') || '无'}</div></div></div>`;
 
       document.getElementById('radar-panel').innerHTML = `
-        <div class="grid md:grid-cols-2 gap-4">${dCard('A股严选 Top 50 周度变动', diff.a_qualified || { entered: [], dropped: [] })}${dCard('全部港股 Top 50 周度变动', diff.hk_all_score || diff.hk_score_hk || { entered: [], dropped: [] })}${dCard('港股通 Top 50 周度变动', diff.hk_score_hk || { entered: [], dropped: [] })}${dCard('美股 Top 50 周度变动', diff.us_score_cn || { entered: [], dropped: [] })}</div>
+        <div class="grid md:grid-cols-2 gap-4">${dCard('A股严选 Top 50 周度变动', diff.a_qualified || { entered: [], dropped: [] })}${dCard('全部港股 Top 50 周度变动', diff.hk_all_score || diff.hk_score_hk || { entered: [], dropped: [] })}${dCard('港股通 Top 50 周度变动', diff.hk_score_hk || { entered: [], dropped: [] })}${dCard('美股 Top 50 周度变动', diff.us_score_cn || { entered: [], dropped: [] })}${dCard('A股央企回报 Top 20 周度变动', diff.a_soe || { entered: [], dropped: [] })}${dCard('港股央企回报 Top 20 周度变动', diff.hk_soe_hk || { entered: [], dropped: [] })}</div>
         <div class="grid md:grid-cols-2 gap-4">${oCard('A股达标严选 Top 50', a50)}${oCard('全部港股综合打分 Top 50', hkAll50)}${oCard('港股通综合打分 Top 50', hkSc50)}${oCard('美股综合打分 Top 50', us50)}</div>
         <div class="grid md:grid-cols-2 gap-4">${qCard('A股达标严选 Top 50', a50)}${qCard('全部港股综合打分 Top 50', hkAll50)}${qCard('港股通综合打分 Top 50', hkSc50)}${qCard('美股综合打分 Top 50', us50)}</div>
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3 text-xs">
@@ -1083,7 +1170,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function exportCSV() {
       if (state.tab === 'radar') return;
-      const isHK = state.tab.startsWith('hk_'), isUS = state.tab.startsWith('us_'), { filtered } = getRows();
+      const isHK = state.tab.startsWith('hk_'), isUS = state.tab.startsWith('us_'), isSOE = state.tab === 'a_soe' || state.tab === 'hk_soe', { filtered } = getRows();
       const hdr = isHK
         ? ['排名','代码','名称','是否港股通','行业','市值(亿港元)','企业性质','实际控制人','第一大股东','大股东持股%','税务类型','评级','总分','当前回报%','香港账户%','港股通%','税前股息%','净回购%','年报分红率%','TTM分红率%','平滑FCF覆盖','有息负债%','总负债%','毛利率%','净利率%','最新报告期','单季营收增长%','单季净利增长%','TTM营收增长%','TTM净利增长%','主要收入占比','公司简介','10年派息年数','5Y分红CAGR%','10Y分红CAGR%','10年+最新回购额(亿港元)','10年+最新回购股数(万股)','10年总股本变动%','10年回购年数','象限','红灯']
         : isUS
@@ -1099,7 +1186,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             : [rank, s.code, s.name, s.industry, s.mcap_yi, s.own_type, s.controller, s.top_holder, s.top_holder_pct ?? '', m.grade, m.score, m.totalR, s.div_yield, s.buyback_yield, s.payout ?? '', s.payout_ttm ?? '', s.fcf_cov ?? '', s.ocf_b ?? '', s.fcf_3y_b ?? s.fcf_b ?? '', s.idebt ?? '', s.debt_asset ?? '', s.gm ?? '', s.nm ?? '', s.q_label, s.q_rev_yoy ?? '', s.q_np_yoy ?? '', s.ttm_rev_yoy ?? '', s.ttm_np_yoy ?? '', segStr, s.profile, s.div_yrs_10, s.dps_cagr ?? '', s.dps_cagr_10 ?? '', s.bb_tot_amt, s.bb_tot_sh, s.sh_chg_10y ?? '', s.bb_yrs_10, s.roic ?? s.roe ?? '', s.quadrant, fl];
       });
       const csv = '\uFEFF' + [hdr, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
-      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' })); a.download = `shareholder_return_${state.tab}_${RAW.run_date}.csv`; a.click();
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' })); a.download = `shareholder_return_${state.tab}${isSOE ? '_' + state.soeRank : ''}_${RAW.run_date}.csv`; a.click();
     }
 
     function resetFilters() {

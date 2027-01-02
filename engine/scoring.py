@@ -396,6 +396,21 @@ def score_and_rank_datasets(
     hk_yield_top50_hk = sorted(hk_sc_scored, key=lambda x: (x["shareholder_return_hk"], x["score_hk"]), reverse=True)[: config.HK_TOP_N]
     hk_yield_top50_sc = sorted(hk_sc_scored, key=lambda x: (x["shareholder_return_sc"], x["score_sc"]), reverse=True)[: config.HK_TOP_N]
 
+    # Central SOE (央企) Shareholder Return Top 20 — ranked by pure TTM shareholder return (score as tiebreaker)
+    soe_n = getattr(config, "SOE_TOP_N", 20)
+    a_soe_top20 = sorted(
+        [s for s in a_scored if s.get("ownership_type") == "央企"],
+        key=lambda x: (x["shareholder_return_ttm"], x["score"]),
+        reverse=True,
+    )[:soe_n]
+    hk_soe = [s for s in hk_scored if s.get("ownership_type") == "央企"]
+    hk_soe_top20_hk = sorted(hk_soe, key=lambda x: (x["shareholder_return_hk"], x["score_hk"]), reverse=True)[:soe_n]
+    hk_soe_top20_sc = sorted(
+        [s for s in hk_soe if s.get("is_stock_connect", True)],
+        key=lambda x: (x["shareholder_return_sc"], x["score_sc"]),
+        reverse=True,
+    )[:soe_n]
+
     # US Stocks Top 50 (Score Top 50 requires meaningful >=3% pretax shareholder return floor; Yield Top 50 is unfiltered)
     us_qualified = [s for s in us_scored if s.get("beats_2x_cgb", True)]
     if len(us_qualified) < config.US_TOP_N:
@@ -422,6 +437,12 @@ def score_and_rank_datasets(
         s["rank_yield_hk"] = idx
     for idx, s in enumerate(hk_yield_top50_sc, 1):
         s["rank_yield_sc"] = idx
+    for idx, s in enumerate(a_soe_top20, 1):
+        s["rank_soe"] = idx
+    for idx, s in enumerate(hk_soe_top20_hk, 1):
+        s["rank_soe_hk"] = idx
+    for idx, s in enumerate(hk_soe_top20_sc, 1):
+        s["rank_soe_sc"] = idx
     for idx, s in enumerate(us_score_top50_cn, 1):
         s["rank_us_score_cn"] = idx
     for idx, s in enumerate(us_yield_top50_cn, 1):
@@ -448,6 +469,10 @@ def score_and_rank_datasets(
             "hk_s_grade_sc": sum(1 for x in hk_score_top50_sc if x["grade_sc"] == "S"),
             "hk_avg_return_hk_top50": round(sum(x["shareholder_return_hk"] for x in hk_score_top50_hk) / max(1, len(hk_score_top50_hk)), 2),
             "hk_avg_return_sc_top50": round(sum(x["shareholder_return_sc"] for x in hk_score_top50_sc) / max(1, len(hk_score_top50_sc)), 2),
+            "a_soe_count": sum(1 for x in a_scored if x.get("ownership_type") == "央企"),
+            "hk_soe_count": len(hk_soe),
+            "a_soe_avg_return_top20": round(sum(x["shareholder_return_ttm"] for x in a_soe_top20) / max(1, len(a_soe_top20)), 2),
+            "hk_soe_avg_return_hk_top20": round(sum(x["shareholder_return_hk"] for x in hk_soe_top20_hk) / max(1, len(hk_soe_top20_hk)), 2),
             "us_universe": (us_raw or {}).get("universe_count", 0),
             "us_deep_analyzed": (us_raw or {}).get("deep_analyzed_count", 0),
             "us_s_grade_cn": sum(1 for x in us_score_top50_cn if x["grade_hk"] == "S"),
@@ -467,6 +492,9 @@ def score_and_rank_datasets(
             "hk_score_sc": [x["code"] for x in hk_score_top50_sc],
             "hk_yield_hk": [x["code"] for x in hk_yield_top50_hk],
             "hk_yield_sc": [x["code"] for x in hk_yield_top50_sc],
+            "a_soe": [x["code"] for x in a_soe_top20],
+            "hk_soe_hk": [x["code"] for x in hk_soe_top20_hk],
+            "hk_soe_sc": [x["code"] for x in hk_soe_top20_sc],
             "us_score_cn": [x["code"] for x in us_score_top50_cn],
             "us_score_std": [x["code"] for x in us_score_top50_std],
             "us_yield_cn": [x["code"] for x in us_yield_top50_cn],

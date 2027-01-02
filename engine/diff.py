@@ -129,6 +129,8 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
             "hk_score_hk": {"entered": [], "dropped": [], "movers": []},
             "hk_score_sc": {"entered": [], "dropped": [], "movers": []},
             "us_score_cn": {"entered": [], "dropped": [], "movers": []},
+            "a_soe": {"entered": [], "dropped": [], "movers": []},
+            "hk_soe_hk": {"entered": [], "dropped": [], "movers": []},
         }
     else:
         prev_a_map = {x["code"]: x for x in prev_data.get("a_pool", [])}
@@ -142,6 +144,8 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
         prev_hk_all_set = set(prev_hk_all_codes)
         prev_us_codes = prev_data.get("top50_codes", {}).get("us_score_cn", [])
         prev_us_set = set(prev_us_codes)
+        prev_a_soe_codes = prev_data.get("top50_codes", {}).get("a_soe", [])
+        prev_hk_soe_codes = prev_data.get("top50_codes", {}).get("hk_soe_hk", [])
 
         # Annotate per-stock week-over-week deltas directly onto pool records
         for c, s in curr_a_map.items():
@@ -200,6 +204,24 @@ def compute_weekly_diff_and_save(dataset: dict[str, Any], run_date: str) -> dict
                     prev_us_map, curr_us_map, "shareholder_return_hk", "score_hk",
                 )
                 if prev_us_codes
+                else {"entered": [], "dropped": [], "movers": []}
+            ),
+            "a_soe": (
+                _diff_list(
+                    prev_a_soe_codes,
+                    dataset["top50_codes"].get("a_soe", []),
+                    prev_a_map, curr_a_map, "shareholder_return_ttm", "score",
+                )
+                if prev_a_soe_codes
+                else {"entered": [], "dropped": [], "movers": []}
+            ),
+            "hk_soe_hk": (
+                _diff_list(
+                    prev_hk_soe_codes,
+                    dataset["top50_codes"].get("hk_soe_hk", []),
+                    prev_hk_map, curr_hk_map, "shareholder_return_hk", "score_hk",
+                )
+                if prev_hk_soe_codes
                 else {"entered": [], "dropped": [], "movers": []}
             ),
         }

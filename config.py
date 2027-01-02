@@ -35,6 +35,7 @@ US_MIN_PRICE_USD = 2.0                    # 剔除低价股
 US_MIN_DOLLAR_VOL_USD = 5_000_000         # 日成交额 >= 500 万美元
 US_DEEP_CANDIDATES = 260                  # 深度财务抓取候选数量 (全市场高回报 + 大盘蓝筹高回报 + 强回购 + 头部大市值)
 US_TOP_N = 50
+SOE_TOP_N = 20
 
 # Macro fallback defaults (overridden live on every run)
 DEFAULT_CN_10Y_YIELD = 1.60               # %
