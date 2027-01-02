@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+from report.gemini_assistant import ASSISTANT_DRAWER_HTML, ASSISTANT_SCRIPT, ASSISTANT_STYLE
 
 
 def render_markdown_brief(dataset: dict[str, Any]) -> str:
@@ -358,6 +359,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     tbody tr.row-hover:hover,tbody tr.row-hover:hover .sticky-rank,tbody tr.row-hover:hover .sticky-name{background:color-mix(in srgb,var(--primary) 7%,var(--card))}
     .ctl-h{height:34px}
     select.ctl-h{appearance:auto}
+    /*__ASSISTANT_STYLE__*/
   </style>
 </head>
 <body class="bg-[var(--background)] text-[var(--foreground)] antialiased min-h-screen m-0 p-0 text-sm">
@@ -477,11 +479,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="relative z-10 w-full max-w-2xl h-full max-h-screen overflow-y-auto bg-[var(--card)] border-l border-[var(--border)] shadow-2xl flex flex-col">
       <div class="sticky top-0 z-20 flex items-start justify-between gap-3 px-5 py-4 bg-[var(--card)] border-b border-[var(--border)]">
         <div id="detail-header" class="min-w-0"></div>
-        <button id="detail-close" class="shrink-0 text-xs px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] cursor-pointer font-medium">关闭 ✕</button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button id="detail-ask-ai" class="text-xs px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-95 cursor-pointer font-semibold" title="带入该公司完整体检与10年分红回购数据向 Gemini 问询">✨ 问 Gemini</button>
+          <button id="detail-close" class="text-xs px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] cursor-pointer font-medium">关闭 ✕</button>
+        </div>
       </div>
       <div id="detail-content" class="p-5 space-y-4"></div>
     </div>
   </div>
+  <!--__ASSISTANT_DRAWER__-->
 
   <script>
     const RAW = __PAYLOAD_JSON__;
@@ -951,6 +957,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('detail-header').innerHTML = `
         <div class="flex flex-wrap items-center gap-2"><span class="px-2 py-0.5 rounded-md font-bold text-xs grade-${m.grade}">${m.grade} 级 · ${m.score.toFixed(1)} 分</span>${ownBadge(s.own_type, true)}${mktBadge}<h2 class="text-base sm:text-lg font-bold tracking-tight">${esc(s.name)} <span class="font-mono text-[var(--muted-foreground)] text-sm font-normal">${isHK ? s.code + '.HK' : s.code}</span></h2></div>
         <div class="text-xs text-[var(--muted-foreground)] mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5"><span>${esc(s.industry)}</span><span>·</span><span class="tabular-nums">现价 ${pxStr}</span><span>·</span><span class="tabular-nums">市值 ${mcStr}</span><span>·</span><span>PE ${fmtN(s.pe_ttm, 1, 'x')}</span><span>·</span><span>财报 ${s.report_date || '-'}</span></div>`;
+      const askBtn = document.getElementById('detail-ask-ai');
+      if (askBtn) askBtn.onclick = () => { if (typeof openAssistant === 'function') openAssistant(s); };
 
       const kpiChLabel = isUS ? usChObj().label : (isHK ? (state.hkChannel === 'sc' && !s.is_sc ? '香港账户' : chObj().label) : 'TTM 总回报');
       const kpiStrip = `<div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
@@ -1202,7 +1210,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderTable();
     }
 
-    function renderAll() { renderTabs(); renderControls(); renderTable(); if (state.tab === 'radar') renderRadar(); }
+    function renderAll() { renderTabs(); renderControls(); renderTable(); if (state.tab === 'radar') renderRadar(); if (typeof updateAiChrome === 'function') updateAiChrome(); }
     document.getElementById('search-input').oninput = e => { state.search = e.target.value; renderTable(); };
     document.getElementById('btn-clear-search').onclick = () => { state.search = ''; document.getElementById('search-input').value = ''; renderTable(); };
     document.getElementById('filter-ownership').onchange = e => { state.ownership = e.target.value; renderTable(); };
@@ -1217,8 +1225,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const closeM = () => { const m = document.getElementById('detail-modal'); m.classList.add('hidden'); m.classList.remove('flex'); };
     document.getElementById('detail-close').onclick = closeM;
     document.getElementById('detail-backdrop').onclick = closeM;
-    document.addEventListener('keydown', e => { if (e.key === 'Escape') closeM(); });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        if (typeof aiState !== 'undefined' && aiState.open) { closeAssistant(); return; }
+        closeM();
+      }
+    });
     renderMacro(); renderAll();
+    /*__ASSISTANT_SCRIPT__*/
   </script>
 </body>
 </html>
@@ -1290,13 +1304,19 @@ STANDALONE_THEME_STYLE = """
   </script>
 """
 
-IFRAME_HEADER_ACTIONS = """<div class="flex items-center gap-2 self-start md:self-auto shrink-0">
+IFRAME_HEADER_ACTIONS = """<div class="flex flex-wrap items-center gap-2 self-start md:self-auto shrink-0">
+          <button id="btn-ai-open" class="ctl-h text-xs px-3 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-95 font-semibold cursor-pointer inline-flex items-center gap-1" title="打开 Gemini AI 研究助手，随时询问数据来源与公司分析">
+            <span>✨</span><span>AI 研究助手</span>
+          </button>
           <button id="btn-export" class="ctl-h text-xs px-3 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium cursor-pointer">
             导出 Top 50 CSV
           </button>
         </div>"""
 
-STANDALONE_HEADER_ACTIONS = """<div class="flex items-center gap-2 self-start md:self-auto shrink-0">
+STANDALONE_HEADER_ACTIONS = """<div class="flex flex-wrap items-center gap-2 self-start md:self-auto shrink-0">
+          <button id="btn-ai-open" class="ctl-h text-xs px-3 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-95 font-semibold cursor-pointer inline-flex items-center gap-1" title="打开 Gemini AI 研究助手，随时询问数据来源与公司分析">
+            <span>✨</span><span>AI 研究助手</span>
+          </button>
           <button id="btn-theme" onclick="(function(){var r=document.documentElement;var cur=r.getAttribute('data-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');var nxt=cur==='dark'?'light':'dark';r.setAttribute('data-theme',nxt);localStorage.setItem('sr-theme',nxt);})()" class="ctl-h text-xs px-2.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] cursor-pointer" title="切换浅色/深色模式">🌗 主题</button>
           <button id="btn-export" class="ctl-h text-xs px-3 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium cursor-pointer">
             导出 Top 50 CSV
@@ -1313,6 +1333,9 @@ def render_dashboard_html(dataset: dict[str, Any], standalone: bool = False) -> 
         .replace("__PAYLOAD_JSON__", payload_json)
         .replace("__PRESETS_JSON__", presets_json)
         .replace("<!--__HEADER_ACTIONS__-->", STANDALONE_HEADER_ACTIONS if standalone else IFRAME_HEADER_ACTIONS)
+        .replace("/*__ASSISTANT_STYLE__*/", ASSISTANT_STYLE)
+        .replace("<!--__ASSISTANT_DRAWER__-->", ASSISTANT_DRAWER_HTML)
+        .replace("/*__ASSISTANT_SCRIPT__*/", ASSISTANT_SCRIPT)
     )
     if standalone:
         html = html.replace(
